@@ -20,7 +20,7 @@ use crate::application::engine::{message, Engine};
 use crate::application::ports::DEFAULT_MEMORY_MB;
 use crate::domain::types::{ColType, WIDE_DECIMAL};
 use crate::domain::values::parse_decimal;
-use crate::infrastructure::config::Config;
+use crate::infrastructure::config::{Config, Entry};
 use crate::infrastructure::sources::Connector;
 
 /// Rows per answer.
@@ -146,7 +146,7 @@ impl Server {
                         mb => mb as usize,
                     };
                     let count = r.u32()?;
-                    let sources = (0..count).map(|_| Ok((r.str()?, r.str()?))).collect::<Result<_, String>>()?;
+                    let sources = (0..count).map(|_| Ok((r.str()?, Entry::Url(r.str()?)))).collect::<Result<_, String>>()?;
                     Config { sources, memory_limit_mb, run_at_source: true }.resolve(|name| std::env::var(name).ok())?
                 };
                 let engine = Engine::open(&config, &Connector).await?;

@@ -14,19 +14,53 @@ pub const DEFAULT_MEMORY_MB: usize = 1024;
 
 pub type Batches = Sender<datafusion::error::Result<RecordBatch>>;
 
+/// How to reach a source and what may be done with it.
+#[derive(Debug, Clone, Default)]
+pub struct SourceSettings {
+    pub url: String,
+    pub writable: bool,
+    /// Patterns over `schema.table`, where `*` is any text. Empty includes everything.
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl SourceSettings {
+    pub fn shows(&self, table: &Table) -> bool {
+        let name = format!("{}.{}", table.schema, table.name);
+        let any = |patterns: &[String]| patterns.iter().any(|p| like(p, if p.contains('.') { &name } else { &table.name }));
+        (self.include.is_empty() || any(&self.include)) && !any(&self.exclude)
+    }
+}
+
+/// `*` is any text; upper and lower case are the same.
+fn like(pattern: &str, text: &str) -> bool {
+    let (pattern, text) = (pattern.to_lowercase(), text.to_lowercase());
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = text.strip_prefix(first) else { return false };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else { return rest.is_empty() };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
 /// What a session needs to know before it opens.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Source name -> connection URL.
-    pub sources: BTreeMap<String, String>,
+    pub sources: BTreeMap<String, SourceSettings>,
     pub memory_limit_mb: usize,
     /// Whether joins and aggregations over a single source may run there.
     pub run_at_source: bool,
 }
 
-/// Finds the adapter for a URL.
+/// Finds the adapter for a source.
 pub trait Connect: Send + Sync {
-    fn connect(&self, url: &str) -> Result<Arc<dyn Source>, String>;
+    fn connect(&self, settings: &SourceSettings) -> Result<Arc<dyn Source>, String>;
 }
 
 /// A database: lists its tables, describes a query and streams rows as Arrow batches.
@@ -51,5 +85,37 @@ pub trait Source: Send + Sync + std::fmt::Debug {
     /// A quick guess of the size of a table that `tables` could not tell.
     async fn estimate_rows(&self, _table: &Table) -> Option<u64> {
         None
+    }
+
+    /// Starts a transaction. Only called for sources that the user made writable.
+    async fn begin(&self) -> Result<Box<dyn Writer>, String> {
+        Err(format!("Trevo can't write to {}", self.product()))
+    }
+}
+
+/// A transaction. Dropping it before `commit` undoes what it did, in the
+/// databases that can undo.
+#[async_trait]
+pub trait Writer: Send {
+    /// Gives the number of rows changed.
+    async fn execute(&mut self, sql: &str) -> Result<u64, String>;
+
+    async fn commit(self: Box<Self>) -> Result<(), String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns() {
+        for (p, t) in
+            [("*", ""), ("a*", "ABC"), ("*c", "abc"), ("a*c", "abbc"), ("*b*", "abc"), ("abc", "abc"), ("a*b*c", "axbxc")]
+        {
+            assert!(like(p, t), "{p} {t}");
+        }
+        for (p, t) in [("a", "ab"), ("a*c", "ab"), ("ab*bc", "abc"), ("", "a"), ("*x*", "abc")] {
+            assert!(!like(p, t), "{p} {t}");
+        }
     }
 }

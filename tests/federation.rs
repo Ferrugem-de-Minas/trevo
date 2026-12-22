@@ -1,68 +1,24 @@
 //! Against real databases: docker compose -f dev/docker-compose.yml up -d --wait
 //! and TREVO_TEST_DATABASES=1. Without the variable these tests do nothing.
 
-use std::sync::Arc;
+mod common;
+
 use std::time::{Duration, Instant};
 
-use datafusion::arrow::array::{Array, RecordBatch};
+use common::{configured, error, rows, run, text};
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::ScalarValue;
 use futures::StreamExt;
-use trevo::{
-    application::engine::{message, Engine},
-    infrastructure::{config::Config, sources::Connector},
-};
+use trevo::application::engine::Engine;
 
 /// The same sources, but every join and aggregation runs in Trevo.
 async fn engine_apart() -> Option<Engine> {
-    configured("run_at_source = false\n", "").await
+    configured(|toml| format!("run_at_source = false\n{toml}")).await
 }
 
 async fn engine(extra: &str) -> Option<Engine> {
-    configured("", extra).await
-}
-
-async fn configured(before: &str, extra: &str) -> Option<Engine> {
-    if std::env::var("TREVO_TEST_DATABASES").is_err() {
-        return None;
-    }
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = before.to_string() + &std::fs::read_to_string("dev/trevo.toml").unwrap() + extra;
-    let engine = Engine::open(&Config::from_toml(&config).unwrap(), &Connector).await.unwrap();
-    for m in engine.members.values().filter(|m| m.name != "fora") {
-        assert!(m.tables.is_ok(), "{}: {:?}", m.name, m.tables);
-    }
-    Some(engine)
-}
-
-async fn run(e: &Engine, sql: &str, params: Vec<ScalarValue>) -> Result<Vec<RecordBatch>, String> {
-    let mut stream = e.query(sql, params, None).await?;
-    let mut out = vec![];
-    while let Some(b) = stream.next().await {
-        out.push(b.map_err(message)?);
-    }
-    Ok(out)
-}
-
-/// Rows as "a|b|c", with NULL as "∅".
-async fn rows(e: &Engine, sql: &str) -> Vec<String> {
-    text(&run(e, sql, vec![]).await.unwrap_or_else(|err| panic!("{sql}: {err}")))
-}
-
-fn text(batches: &[RecordBatch]) -> Vec<String> {
-    let mut out = vec![];
-    for b in batches {
-        for i in 0..b.num_rows() {
-            let cell = |c: &Arc<dyn Array>| if c.is_null(i) { "∅".into() } else { array_value_to_string(c, i).unwrap() };
-            out.push(b.columns().iter().map(cell).collect::<Vec<_>>().join("|"));
-        }
-    }
-    out
-}
-
-async fn error(e: &Engine, sql: &str) -> String {
-    run(e, sql, vec![]).await.expect_err(sql)
+    configured(|toml| format!("{toml}{extra}")).await
 }
 
 const TYPES: [&str; 5] = ["vendas.tipos", "crm.tipos", "crm_maria.tipos", "eventos.tipos", "metas.metas"];

@@ -14,6 +14,7 @@ use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use super::catalog::{Catalog, Member, Members, RemoteFunction};
 use super::federation::RunAtSource;
 use super::ports::{Connect, Settings, Source};
+use super::writes;
 
 /// The catalog where `source.table` is looked up.
 pub const HOME: &str = "trevo";
@@ -26,17 +27,18 @@ pub struct Engine {
 impl Engine {
     /// Connects to every source at the same time. One that fails doesn't stop the others.
     pub async fn open(config: &Settings, connector: &dyn Connect) -> Result<Self, String> {
-        let loading = config.sources.iter().map(|(name, url)| async move {
-            let opened = connector.connect(url);
+        let loading = config.sources.iter().map(|(name, settings)| async move {
+            let opened = connector.connect(settings);
             let (source, tables) = match opened {
                 Err(e) => (None, Err(e)),
                 Ok(source) => {
                     let source: Arc<dyn Source> = source;
-                    let tables = source.tables().await.map(|t| t.into_iter().map(Arc::new).collect());
+                    let tables = source.tables().await;
+                    let tables = tables.map(|t| t.into_iter().filter(|t| settings.shows(t)).map(Arc::new).collect());
                     (Some(source), tables)
                 }
             };
-            (name.clone(), Arc::new(Member { name: name.clone(), source, tables }))
+            (name.clone(), Arc::new(Member { name: name.clone(), source, writable: settings.writable, tables }))
         });
         let members: Members = Arc::new(futures::future::join_all(loading).await.into_iter().collect::<BTreeMap<_, _>>());
 
@@ -79,28 +81,86 @@ impl Engine {
         }
     }
 
+    /// Runs any statement.
+    pub async fn run(&self, sql: &str, params: Vec<ScalarValue>, max_rows: Option<usize>) -> Result<Outcome, String> {
+        if let Some((name, native)) = execute_on(sql) {
+            return self.execute_on(name, native).await.map(Outcome::Changed);
+        }
+        let options =
+            SQLOptions::new().with_allow_ddl(false).with_allow_dml(true).with_allow_copy(false).with_allow_statements(false);
+        let run = async {
+            let state = self.ctx.state();
+            let dialect = state.config_options().sql_parser.dialect;
+            let mut statement = state.sql_to_statement(sql, &dialect)?;
+            let named = writes::named_columns(&statement)?;
+            writes::prepare(&mut statement);
+            let mut plan = state.statement_to_plan(statement).await?;
+            options.verify_plan(&plan)?;
+            if !params.is_empty() {
+                plan = plan.with_param_values(params)?;
+            }
+            if let LogicalPlan::Dml(dml) = &plan {
+                return Ok(Outcome::Changed(writes::write(&self.ctx, dml, named).await?));
+            }
+            // EXPLAIN can't be inside another plan, and is short anyway.
+            let explain = matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
+            let mut frame = self.ctx.execute_logical_plan(plan).await?;
+            if let Some(max) = max_rows.filter(|_| !explain) {
+                frame = frame.limit(0, Some(max))?;
+            }
+            Ok(Outcome::Rows(frame.execute_stream().await?))
+        };
+        run.await.map_err(message)
+    }
+
+    /// Runs a query, and only that.
     pub async fn query(
         &self,
         sql: &str,
         params: Vec<ScalarValue>,
         max_rows: Option<usize>,
     ) -> Result<SendableRecordBatchStream, String> {
-        let options =
-            SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_copy(false).with_allow_statements(false);
-        let run = async {
-            let mut frame = self.ctx.sql_with_options(sql, options).await?;
-            if !params.is_empty() {
-                frame = frame.with_param_values(params)?;
-            }
-            // EXPLAIN can't be inside another plan, and is short anyway.
-            let explain = matches!(frame.logical_plan(), LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
-            if let Some(max) = max_rows.filter(|_| !explain) {
-                frame = frame.limit(0, Some(max))?;
-            }
-            frame.execute_stream().await
-        };
-        run.await.map_err(message)
+        match self.run(sql, params, max_rows).await? {
+            Outcome::Rows(rows) => Ok(rows),
+            Outcome::Changed(_) => Err("this statement gives no rows".into()),
+        }
     }
+
+    /// Sends a statement to a source as it is, in the SQL of that database.
+    pub async fn execute_on(&self, name: &str, sql: &str) -> Result<u64, String> {
+        let known = || self.members.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let member = self.members.get(name).ok_or_else(|| format!("there is no source {name}; the sources are {}", known()))?;
+        if !member.writable {
+            return Err(format!("source {name} is read-only; to allow changes, set writable = true for it in the configuration"));
+        }
+        let source = member.source.as_ref().ok_or_else(|| format!("source {name} is unavailable"))?;
+        let run = async {
+            let mut writer = source.begin().await?;
+            let changed = writer.execute(sql).await?;
+            writer.commit().await?;
+            Ok(changed)
+        };
+        run.await.map_err(|e: String| format!("source {name}: {e}"))
+    }
+}
+
+/// What a statement gives back.
+pub enum Outcome {
+    Rows(SendableRecordBatchStream),
+    /// How many rows were inserted, updated or deleted.
+    Changed(u64),
+}
+
+/// `EXECUTE ON source <SQL of that database>`
+fn execute_on(sql: &str) -> Option<(&str, &str)> {
+    let mut rest = sql.trim_start();
+    for word in ["execute", "on"] {
+        let head = rest.get(..word.len())?;
+        rest = rest[word.len()..].strip_prefix(char::is_whitespace)?.trim_start();
+        head.eq_ignore_ascii_case(word).then_some(())?;
+    }
+    let (name, native) = rest.split_once(char::is_whitespace)?;
+    Some((name, native.trim()))
 }
 
 /// The error without the layers that only make sense inside DataFusion.

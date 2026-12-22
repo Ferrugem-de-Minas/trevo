@@ -117,6 +117,25 @@ impl Dialect {
         }
     }
 
+    pub fn many_rows_per_insert(self) -> bool {
+        !matches!(self, Dialect::Oracle | Dialect::Unknown)
+    }
+
+    pub fn delete(self, table: &str, condition: &str) -> String {
+        match self {
+            Dialect::Clickhouse if condition.is_empty() => format!("DELETE FROM {table} WHERE true"),
+            _ => format!("DELETE FROM {table}{condition}"),
+        }
+    }
+
+    pub fn update(self, table: &str, set: &str, condition: &str) -> String {
+        match self {
+            Dialect::Clickhouse if condition.is_empty() => format!("ALTER TABLE {table} UPDATE {set} WHERE true"),
+            Dialect::Clickhouse => format!("ALTER TABLE {table} UPDATE {set}{condition}"),
+            _ => format!("UPDATE {table} SET {set}{condition}"),
+        }
+    }
+
     pub fn max_list(self) -> usize {
         match self {
             Dialect::Oracle => 1000,

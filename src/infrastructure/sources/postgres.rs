@@ -13,6 +13,8 @@ pub struct Postgres {
 
 cells!(PgRow);
 
+transaction!(PgConnection);
+
 const Q: Dialect = Dialect::Postgres;
 
 impl Postgres {
@@ -130,6 +132,12 @@ impl Source for Postgres {
         }
         let _ = conn.close().await;
         Ok(columns)
+    }
+
+    async fn begin(&self) -> Result<Box<dyn Writer>, String> {
+        let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
+        conn.execute("BEGIN").await.map_err(sql_error)?;
+        Ok(Box::new(Transaction(conn)))
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {

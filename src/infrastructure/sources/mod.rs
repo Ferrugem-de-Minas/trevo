@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 
-use crate::application::ports::{Batches, Connect, Source};
+use crate::application::ports::{Batches, Connect, Source, SourceSettings, Writer};
 use crate::domain::dialect::Dialect;
 use crate::domain::types::{arrow_schema, type_args, ColType, Column, Filter, Key, Mapping, Table, WIDE_DECIMAL, X};
 use crate::domain::values::{BatchBuilder, Cells};
@@ -23,7 +23,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Connector;
 
 impl Connect for Connector {
-    fn connect(&self, url: &str) -> Result<Arc<dyn Source>, String> {
+    fn connect(&self, settings: &SourceSettings) -> Result<Arc<dyn Source>, String> {
+        let url = settings.url.as_str();
         Ok(match url.split(':').next().unwrap_or_default() {
             "postgres" | "postgresql" => Arc::new(postgres::Postgres::new(url)?),
             "mysql" | "mariadb" => Arc::new(mysql::Mysql::new(url)?),
@@ -106,6 +107,28 @@ pub async fn wait_for_stops() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// A transaction over a sqlx connection that is already in one. Closing the
+/// connection without a COMMIT undoes it.
+struct Transaction<C>(C);
+
+macro_rules! transaction {
+    ($conn:ty) => {
+        #[async_trait]
+        impl Writer for Transaction<$conn> {
+            async fn execute(&mut self, sql: &str) -> Result<u64, String> {
+                Ok(self.0.execute(sql).await.map_err(sql_error)?.rows_affected())
+            }
+
+            async fn commit(mut self: Box<Self>) -> Result<(), String> {
+                self.0.execute("COMMIT").await.map_err(sql_error)?;
+                let _ = self.0.close().await;
+                Ok(())
+            }
+        }
+    };
+}
+use transaction;
 
 /// Implements `Cells` for a sqlx row whose query already converts the values.
 macro_rules! cells {

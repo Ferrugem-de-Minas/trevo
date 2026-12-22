@@ -59,6 +59,13 @@ impl OptimizerRule for RunAtSource {
     }
 }
 
+/// The conditions of a plan that only filters one table. `None` when the
+/// database can't apply them exactly.
+pub fn conditions(plan: &LogicalPlan) -> Option<String> {
+    let q = query(plan)?;
+    (q.depth == 0).then(|| q.conditions.join(" AND "))
+}
+
 /// A query in the making, over a single source. The columns are in the same
 /// order as in the plan it came from.
 struct Query {
@@ -125,6 +132,7 @@ impl Query {
             schema: arrow_schema(&self.columns),
             columns: self.columns.into(),
             table: None,
+            writable: false,
             rows: self.rows,
             depth: self.depth,
         };

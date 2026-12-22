@@ -4,14 +4,13 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::application::ports::{Settings, DEFAULT_MEMORY_MB};
+use crate::application::ports::{Settings, SourceSettings, DEFAULT_MEMORY_MB};
 
 /// The file as it is written.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Source name -> connection URL.
-    pub sources: BTreeMap<String, String>,
+    pub sources: BTreeMap<String, Entry>,
     /// Ceiling for joins, sorts and aggregations. A query that needs more fails
     /// instead of taking the whole computer down.
     #[serde(default = "default_memory")]
@@ -20,6 +19,23 @@ pub struct Config {
     /// databases, more data over the network.
     #[serde(default = "yes")]
     pub run_at_source: bool,
+}
+
+/// `name = "url"`, or `name = { url = "...", ... }` when there is more to say.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, expecting = "a source must be a URL or a table with url, writable, include and exclude")]
+pub enum Entry {
+    Url(String),
+    Full(Source),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Source {
+    pub url: String,
+    pub writable: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -37,15 +53,22 @@ impl Config {
     }
 
     /// Expands `${VARIABLE}` and checks the names.
-    pub fn resolve(mut self, env: impl Fn(&str) -> Option<String>) -> Result<Settings, String> {
+    pub fn resolve(self, env: impl Fn(&str) -> Option<String>) -> Result<Settings, String> {
         if self.sources.is_empty() {
             return Err("no source configured: add at least one name = \"url\" under [sources]".into());
         }
-        for (name, url) in self.sources.iter_mut() {
-            check_name(name)?;
-            *url = expand(url, &env).map_err(|e| format!("source {name}: {e}"))?;
+        let mut sources = BTreeMap::new();
+        for (name, entry) in self.sources {
+            check_name(&name)?;
+            let source = match entry {
+                Entry::Url(url) => Source { url, ..Default::default() },
+                Entry::Full(source) => source,
+            };
+            let url = expand(&source.url, &env).map_err(|e| format!("source {name}: {e}"))?;
+            let Source { writable, include, exclude, .. } = source;
+            sources.insert(name, SourceSettings { url, writable, include, exclude });
         }
-        Ok(Settings { sources: self.sources, memory_limit_mb: self.memory_limit_mb, run_at_source: self.run_at_source })
+        Ok(Settings { sources, memory_limit_mb: self.memory_limit_mb, run_at_source: self.run_at_source })
     }
 }
 
@@ -86,13 +109,13 @@ mod tests {
     use super::*;
 
     fn config(name: &str, url: &str) -> Config {
-        Config { sources: [(name.to_string(), url.to_string())].into(), memory_limit_mb: 1, run_at_source: true }
+        Config { sources: [(name.to_string(), Entry::Url(url.to_string()))].into(), memory_limit_mb: 1, run_at_source: true }
     }
 
     #[test]
     fn expands_and_escapes_variables() {
         let c = config("a", "postgres://u:${PW}@h/db").resolve(|_| Some("p@s/s".into())).unwrap();
-        assert_eq!(c.sources["a"], "postgres://u:p%40s%2Fs@h/db");
+        assert_eq!(c.sources["a"].url, "postgres://u:p%40s%2Fs@h/db");
         let e = config("a", "x${PW}").resolve(|_| None).unwrap_err();
         assert_eq!(e, "source a: the environment variable PW is not set");
     }
@@ -102,5 +125,13 @@ mod tests {
         for name in ["", "Vendas", "a-b", "1a", "trevo"] {
             assert!(config(name, "x").resolve(|_| None).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_source_may_say_more_than_its_url() {
+        let c = Config::from_toml("[sources]\na = 'x'\nb = { url = 'y', writable = true, exclude = ['tmp_*'] }").unwrap();
+        assert!(!c.sources["a"].writable && c.sources["b"].writable);
+        assert_eq!(c.sources["b"].exclude, ["tmp_*"]);
+        assert!(Config::from_toml("[sources]\na = { url = 'x', writeable = true }").is_err());
     }
 }

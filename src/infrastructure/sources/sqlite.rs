@@ -11,6 +11,8 @@ pub struct Sqlite {
     options: SqliteConnectOptions,
 }
 
+transaction!(SqliteConnection);
+
 const Q: Dialect = Dialect::Sqlite;
 
 impl Sqlite {
@@ -151,6 +153,13 @@ impl Source for Sqlite {
             }
         }
         Ok(columns)
+    }
+
+    async fn begin(&self) -> Result<Box<dyn Writer>, String> {
+        let options = self.options.clone().read_only(false).pragma("query_only", "off");
+        let mut conn = connecting(SqliteConnection::connect_with(&options)).await?;
+        conn.execute("BEGIN IMMEDIATE").await.map_err(sql_error)?;
+        Ok(Box::new(Transaction(conn)))
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {

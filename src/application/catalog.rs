@@ -32,6 +32,7 @@ use crate::domain::types::{arrow_schema, at, ColType, Column, Mapping, Table};
 pub struct Member {
     pub name: String,
     pub source: Option<Arc<dyn Source>>,
+    pub writable: bool,
     /// Or the reason why the source is unavailable.
     pub tables: Result<Vec<Arc<Table>>, String>,
 }
@@ -107,6 +108,7 @@ impl SchemaProvider for RemoteSchema {
             origin: self.member.name.clone(),
             rows: table.rows,
             table: Some(table.clone()),
+            writable: self.member.writable,
             depth: 0,
             from,
             source,
@@ -132,6 +134,7 @@ pub struct RemoteTable {
     pub schema: SchemaRef,
     pub table: Option<Arc<Table>>,
     pub rows: Option<u64>,
+    pub writable: bool,
     /// How many queries Trevo already nested in `from`.
     pub depth: usize,
 }
@@ -383,6 +386,7 @@ impl TableFunctionImpl for RemoteFunction {
             schema: arrow_schema(&columns),
             columns: columns.into(),
             table: None,
+            writable: false,
             rows: None,
             depth: 0,
             source,

@@ -1,0 +1,160 @@
+//! Writing to real databases: see tests/federation.rs for how to run them.
+
+mod common;
+
+use common::{configured, error, rows};
+use trevo::application::engine::{Engine, Outcome};
+
+/// Every source of dev/trevo.toml, now writable.
+async fn writable() -> Option<Engine> {
+    configured(|toml| {
+        let lines = toml.lines().map(|l| match l.split_once(" = \"") {
+            Some((name, url)) => format!("{name} = {{ url = \"{}, writable = true }}", url),
+            None => l.to_string(),
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    })
+    .await
+}
+
+async fn change(e: &Engine, sql: &str) -> Result<u64, String> {
+    match e.run(sql, vec![], None).await? {
+        Outcome::Changed(n) => Ok(n),
+        Outcome::Rows(_) => panic!("{sql} gave rows"),
+    }
+}
+
+async fn native(e: &Engine, source: &str, statements: &[&str]) {
+    for sql in statements {
+        change(e, &format!("EXECUTE ON {source} {sql}")).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+}
+
+const TABLES: [(&str, &str, &str); 5] = [
+    ("vendas", "create table {t} (id int primary key, n numeric(12,3), t text, d date, quando timestamp, ok boolean, padrao text default 'sim')", ""),
+    ("crm", "create table {t} (id int primary key, n decimal(12,3), t text, d date, quando datetime(6), ok bit(1), padrao varchar(9) default 'sim')", ""),
+    ("crm_maria", "create table {t} (id int primary key, n decimal(12,3), t text, d date, quando datetime(6), ok bit(1), padrao varchar(9) default 'sim')", ""),
+    ("eventos", "create table {t} (id Int32, n Nullable(Decimal(12,3)), t Nullable(String), d Nullable(Date32), quando Nullable(DateTime64(6, 'UTC')), ok Nullable(Bool), padrao String default 'sim')", " engine = MergeTree order by id"),
+    ("metas", "create table {t} (id integer primary key, n numeric, t text, d date, quando timestamp, ok boolean, padrao text default 'sim')", ""),
+];
+
+/// Tables with the same columns in the five databases, seen by a new session.
+async fn tables(name: &str) -> Option<Engine> {
+    let e = writable().await?;
+    for (source, create, tail) in TABLES {
+        native(&e, source, &[&format!("drop table if exists {name}"), &(create.replace("{t}", name) + tail)]).await;
+    }
+    writable().await
+}
+
+const ROWS: &str =
+    "(1, 12.345, 'Ação d''água \\ 100% \"x\" `y`', date '2026-02-28', timestamp '2026-02-28 13:14:15.123456', true),
+    (2, -0.001, '', date '1900-01-01', timestamp '1969-12-31 23:59:59.999999', false),
+    (3, null, null, null, null, null)";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_between_every_pair_of_databases() {
+    let Some(e) = tables("copia").await else { return };
+    let list = "id, n, t, cast(d as varchar), cast(quando as varchar), ok, padrao";
+    for (from, ..) in TABLES {
+        let clean = change(&e, &format!("delete from {from}.copia")).await;
+        assert!(clean.is_ok(), "{from}: {clean:?}");
+        let sql = format!("insert into {from}.copia (id, n, t, d, quando, ok) values {ROWS}");
+        assert_eq!(change(&e, &sql).await, Ok(3), "{from}");
+        let original = rows(&e, &format!("select {list} from {from}.copia order by id")).await;
+        assert!(original[0].starts_with("1|12.345|Ação d'água \\ 100% \"x\" `y`|2026-02-28|2026-02-28"), "{from}: {original:?}");
+        assert!(original[0].ends_with("|true|sim") && original[2] == "3|∅|∅|∅|∅|∅|sim", "{from}: {original:?}");
+        for (to, ..) in TABLES.iter().filter(|t| t.0 != from) {
+            change(&e, &format!("delete from {to}.copia")).await.unwrap();
+            // SQLite keeps dates as text, which is also how they leave it.
+            let copied = change(&e, &format!("insert into {to}.copia select * from {from}.copia")).await;
+            assert_eq!(copied, Ok(3), "{from} to {to}");
+            let same = "select a.id from {a}.copia a join {b}.copia b on a.id = b.id
+                where a.t is not distinct from b.t and a.ok is not distinct from b.ok and a.padrao = b.padrao
+                  and cast(a.n as decimal(12,3)) is not distinct from cast(b.n as decimal(12,3))
+                  and cast(a.d as date) is not distinct from cast(b.d as date)
+                  and cast(cast(a.quando as timestamp) as varchar) is not distinct from cast(cast(b.quando as timestamp) as varchar)
+                order by 1";
+            let same = rows(&e, &same.replace("{a}", from).replace("{b}", to)).await;
+            assert_eq!(same, ["1", "2", "3"], "{from} to {to}: {:?}", rows(&e, &format!("select {list} from {to}.copia")).await);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_and_deletes() {
+    let Some(e) = tables("mexe").await else { return };
+    for (s, ..) in TABLES {
+        let t = format!("{s}.mexe");
+        change(&e, &format!("insert into {t} (id, n, t) select value, value as n, 'Ana' from generate_series(1, 1200)"))
+            .await
+            .unwrap();
+        change(&e, &format!("update {t} set t = 'ana' where id = 7")).await.unwrap();
+        // Case matters here, whatever the collation there.
+        assert_eq!(change(&e, &format!("update {t} set padrao = 'x' where t = 'ana'")).await, Ok(1), "{s}");
+        assert_eq!(rows(&e, &format!("select id from {t} where padrao = 'x'")).await, ["7"], "{s}");
+        assert_eq!(change(&e, &format!("delete from {t} where id > 1190")).await, Ok(10), "{s}");
+        assert_eq!(change(&e, &format!("delete from {t} where id > 5000")).await, Ok(0), "{s}");
+        assert_eq!(rows(&e, &format!("select count(*) from {t}")).await, ["1190"], "{s}");
+        if s == "eventos" {
+            // Without a real primary key, only what ClickHouse can do alone.
+            let e = error(&e, &format!("update {t} set n = n * 2 where id = 1")).await;
+            assert!(e.contains("no primary key"), "{e}");
+            continue;
+        }
+        assert_eq!(change(&e, &format!("update {t} set n = n * 1.5, t = upper(t) where id <= 3")).await, Ok(3), "{s}");
+        let after = rows(&e, &format!("select id, cast(n as double), t from {t} where id <= 4 order by id")).await;
+        assert_eq!(after, ["1|1.5|ANA", "2|3.0|ANA", "3|4.5|ANA", "4|4.0|Ana"], "{s}");
+        // The rows are chosen by another database.
+        let sql = format!("delete from {t} where id in (select id from crm.clientes where nome like 'J%')");
+        assert_eq!(change(&e, &sql).await, Ok(1), "{s}");
+        let sql = format!("update {t} as a set t = c.nome from crm.clientes c where c.id = a.id and c.id = 1");
+        assert_eq!(change(&e, &sql).await, Ok(1), "{s}");
+        assert_eq!(
+            rows(&e, &format!("select id, t from {t} where id < 5 and id <> 2 order by 1")).await,
+            ["1|Ana", "4|Ana"],
+            "{s}"
+        );
+        assert_eq!(change(&e, &format!("delete from {t} where length(t) + id > 1000")).await, Ok(193), "{s}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_undoes_everything() {
+    let Some(e) = tables("falha").await else { return };
+    for (s, ..) in TABLES.iter().filter(|t| t.0 != "eventos") {
+        let t = format!("{s}.falha");
+        // The repeated key only shows up in the third statement.
+        let sql =
+            format!("insert into {t} (id) select case when value = 1200 then 1 else value end from generate_series(1, 1200)");
+        assert!(change(&e, &sql).await.is_err(), "{s}");
+        // And here it is the reading that fails, halfway.
+        let sql = format!("insert into {t} (id) select 10 / (1000 - value) from generate_series(1, 1200)");
+        assert!(change(&e, &sql).await.is_err(), "{s}");
+        assert_eq!(rows(&e, &format!("select count(*) from {t}")).await, ["0"], "{s}");
+        let sql = format!("update {t} set n = v.x from (values (1, 1), (1, 2)) v(id, x) where v.id = falha.id");
+        change(&e, &format!("insert into {t} (id) values (1)")).await.unwrap();
+        let failure = error(&e, &sql).await;
+        assert!(failure.contains("more than one new value"), "{s}: {failure}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_is_read_only_until_told_otherwise() {
+    let Some(e) = configured(str::to_string).await else { return };
+    for sql in [
+        "delete from crm.clientes",
+        "update vendas.pedidos set total = 0",
+        "insert into metas.metas (cliente_id) values (1)",
+        "EXECUTE ON eventos truncate table acessos",
+        "execute on vendas drop table pedidos",
+    ] {
+        let e = error(&e, sql).await;
+        assert!(e.contains("is read-only; to allow changes, set writable = true"), "{sql}: {e}");
+    }
+    let Some(e) = writable().await else { return };
+    let failure = error(&e, "insert into vendas.pedidos (id) values (1) on conflict do nothing").await;
+    assert!(failure.contains("EXECUTE ON"), "{failure}");
+    let failure = error(&e, "create table vendas.x (id int)").await;
+    assert!(failure.contains("DDL not supported"), "{failure}");
+}

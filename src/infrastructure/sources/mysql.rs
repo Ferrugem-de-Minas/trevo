@@ -13,6 +13,8 @@ pub struct Mysql {
 
 cells!(MySqlRow);
 
+transaction!(MySqlConnection);
+
 const Q: Dialect = Dialect::Mysql;
 
 impl Mysql {
@@ -130,6 +132,12 @@ impl Source for Mysql {
         };
         let _ = conn.close().await;
         Ok(columns)
+    }
+
+    async fn begin(&self) -> Result<Box<dyn Writer>, String> {
+        let mut conn = connecting(MySqlConnection::connect_with(&self.options)).await?;
+        conn.execute("START TRANSACTION").await.map_err(sql_error)?;
+        Ok(Box::new(Transaction(conn)))
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {

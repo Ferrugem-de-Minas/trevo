@@ -13,6 +13,7 @@ use url::Url;
 use super::*;
 
 /// ClickHouse over HTTP, which already speaks Arrow.
+#[derive(Clone)]
 pub struct Clickhouse {
     http: reqwest::Client,
     endpoint: Url,
@@ -60,19 +61,28 @@ impl Clickhouse {
     }
 
     async fn send(&self, sql: String) -> Result<reqwest::Response, String> {
+        self.post(sql, false).await
+    }
+
+    async fn post(&self, sql: String, write: bool) -> Result<reqwest::Response, String> {
+        // 2: only reads, but settings such as the ones below are still allowed.
+        let access = if write {
+            [("mutations_sync", "1"), ("wait_end_of_query", "1")]
+        } else {
+            [("readonly", "2"), ("wait_end_of_query", "0")]
+        };
         let request = self
             .http
             .post(self.endpoint.clone())
             .query(&[
                 ("database", self.database.as_str()),
-                // 2: only reads, but settings such as the ones below are still allowed.
-                ("readonly", "2"),
                 ("max_query_size", "16777216"),
                 ("cancel_http_readonly_queries_on_client_close", "1"),
                 ("output_format_arrow_string_as_string", "1"),
                 ("output_format_arrow_low_cardinality_as_dictionary", "0"),
                 ("output_format_arrow_compression_method", "none"),
             ])
+            .query(&access)
             .header("X-ClickHouse-User", &self.user)
             .header("X-ClickHouse-Key", &self.password)
             .body(sql);
@@ -92,6 +102,25 @@ impl Clickhouse {
     async fn json_rows(&self, sql: &str) -> Result<Vec<Vec<serde_json::Value>>, String> {
         let text = self.send(format!("{sql} FORMAT JSONCompactEachRow")).await?.text().await.map_err(|e| e.to_string())?;
         text.lines().map(|l| serde_json::from_str(l).map_err(|_| format!("unexpected answer from ClickHouse: {l}"))).collect()
+    }
+}
+
+/// ClickHouse has no transactions: what runs stays.
+struct Direct(Clickhouse);
+
+#[async_trait]
+impl Writer for Direct {
+    async fn execute(&mut self, sql: &str) -> Result<u64, String> {
+        let response = self.0.post(sql.to_string(), true).await?;
+        let summary = response.headers().get("X-ClickHouse-Summary").and_then(|h| h.to_str().ok()).unwrap_or_default();
+        let summary: serde_json::Value = serde_json::from_str(summary).unwrap_or_default();
+        let written = summary["written_rows"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
+        response.text().await.map_err(|e| e.to_string())?;
+        Ok(written)
+    }
+
+    async fn commit(self: Box<Self>) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -172,6 +201,10 @@ impl Source for Clickhouse {
     async fn describe(&self, sql: &str) -> Result<Vec<Column>, String> {
         let rows = self.json_rows(&format!("DESCRIBE TABLE ({sql})")).await?;
         Ok(rows.iter().map(|r| column(str_at(r, 0), str_at(r, 1))).collect())
+    }
+
+    async fn begin(&self) -> Result<Box<dyn Writer>, String> {
+        Ok(Box::new(Direct(self.clone())))
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {
