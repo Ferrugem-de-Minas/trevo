@@ -24,8 +24,10 @@ use super::external::{self, External};
 use super::federation::RunAtSource;
 use super::functions::Functions;
 use super::memory::Memory;
+use super::names::Names;
 use super::native::Native;
-use super::ports::{Connect, FunctionSettings, Settings, Source, SourceSettings};
+use super::ports::{Connect, Definition, Settings, Source, SourceSettings};
+use super::syntax;
 use super::writes;
 
 const ONLY_QUERIES: &str = "this statement changes data, and only queries are allowed here";
@@ -40,6 +42,8 @@ pub struct Engine {
     connector: Arc<dyn Connect>,
     settings: Mutex<BTreeMap<String, SourceSettings>>,
     functions: Functions,
+    /// How the databases write the functions of the user.
+    translations: BTreeMap<String, BTreeMap<String, String>>,
     cache: Option<Cache>,
 }
 
@@ -60,22 +64,28 @@ impl Engine {
     /// Connects to every source at the same time. One that fails doesn't stop the others.
     pub async fn open(config: &Settings, connector: Arc<dyn Connect>) -> Result<Self, String> {
         let (mut written, mut external) = (BTreeMap::new(), vec![]);
+        let mut translations = BTreeMap::new();
         for (name, function) in &config.functions {
-            match function {
-                FunctionSettings::Sql(body) => {
+            match &function.local {
+                Some(Definition::Sql(body)) => {
                     written.insert(name.clone(), body.clone());
                 }
-                FunctionSettings::Java(java) => {
+                Some(Definition::Java(java)) => {
                     if java.aggregate {
                         written.insert(name.clone(), format!("{}(array_agg($1))", external::groups(name)));
                     }
                     external.push(External::new(name, java.returns, java.aggregate, connector.function(java)));
                 }
+                None => {}
+            }
+            if !function.at.is_empty() {
+                translations.insert(name.clone(), function.at.clone());
             }
         }
         let mut functions = Functions::new(&written)?;
         // The one of the user wins over one of Trevo with the same name.
-        config.functions.keys().filter(|name| !written.contains_key(*name)).for_each(|name| functions.forget(name));
+        let java = |name: &String| matches!(config.functions[name].local, Some(Definition::Java(_)));
+        config.functions.keys().filter(|n| java(n) && !written.contains_key(*n)).for_each(|name| functions.forget(name));
         let members = Arc::new(Members::default());
         let loading = config.sources.iter().map(|(name, settings)| load(name, settings, connector.as_ref()));
         for member in futures::future::join_all(loading).await {
@@ -102,6 +112,8 @@ impl Engine {
             .with_runtime_env(runtime)
             .with_catalog_list(Arc::new(Catalogs(members.clone())))
             .with_default_features();
+        let mut state = state;
+        state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(syntax::Plus));
         let state = if config.run_at_source { state.with_optimizer_rule(Arc::new(RunAtSource)) } else { state };
         let ctx = SessionContext::new_with_state(state.build());
         ctx.register_udtf("remote", Arc::new(RemoteFunction(members.clone())));
@@ -123,6 +135,7 @@ impl Engine {
             connector,
             settings: Mutex::new(config.sources.clone()),
             functions,
+            translations,
             cache: Cache::new(config.cache),
         })
     }
@@ -198,19 +211,33 @@ impl Engine {
             }
             return self.execute_on(name, native).await.map(Outcome::Changed);
         }
-        let mut statement = {
-            let state = self.ctx.state();
-            let dialect = state.config_options().sql_parser.dialect;
-            state.sql_to_statement(sql, &dialect).map_err(message)?
-        };
-        self.functions.apply(&mut statement)?;
+        let mut statement = syntax::statement(sql)?;
+        self.rewrite(&mut statement)?;
+        self.run_statement(sql, statement, params, max_rows, changes).await.map_err(message)
+    }
+
+    /// Turns what only Trevo understands into SQL that can be planned.
+    fn rewrite(&self, statement: &mut Statement) -> Result<(), String> {
+        let state = self.ctx.state();
         let (catalog, schema) = {
-            let state = self.ctx.state();
             let c = &state.config_options().catalog;
             (c.default_catalog.clone(), c.default_schema.clone())
         };
-        Native { members: &self.members, catalog, schema, made: 0 }.apply(&mut statement)?;
-        self.run_statement(sql, statement, params, max_rows, changes).await.map_err(message)
+        Names { members: &self.members, catalog: &catalog, schema: &schema }.apply(statement)?;
+        let known = |name: &str| {
+            self.functions.has(name)
+                || state.scalar_functions().contains_key(name)
+                || state.aggregate_functions().contains_key(name)
+                || state.window_functions().contains_key(name)
+                || matches!(name, "np" | "unnest" | "grouping" | "struct")
+        };
+        let translations = &self.translations;
+        let mut native = Native { members: &self.members, catalog, schema, translations, known: &known, made: 0 };
+        native.apply(statement)?;
+        self.functions.apply(statement)?;
+        // The definitions of the user may use them too.
+        native.apply(statement)?;
+        native.check(statement)
     }
 
     async fn run_statement(

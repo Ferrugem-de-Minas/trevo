@@ -348,9 +348,7 @@ impl Source for Jdbc {
                 "select s.name, t.name, sum(p.rows) from sys.tables t join sys.schemas s on s.schema_id = t.schema_id
                  join sys.partitions p on p.object_id = t.object_id and p.index_id in (0, 1) group by s.name, t.name"
             }
-            Dialect::Ansi if known.product.starts_with("DB2") => {
-                "select rtrim(tabschema), tabname, card from syscat.tables where card >= 0"
-            }
+            Dialect::Ansi(Ansi::Db2) => "select rtrim(tabschema), tabname, card from syscat.tables where card >= 0",
             _ => return Ok(tables),
         });
         let q = known.dialect;
@@ -372,7 +370,7 @@ impl Source for Jdbc {
                 "select column_name, column_name, num_distinct from all_tab_col_statistics where num_distinct > 0 and {}",
                 same("owner", "table_name")
             ),
-            Dialect::Ansi if known.product.starts_with("DB2") => {
+            Dialect::Ansi(Ansi::Db2) => {
                 format!("select colname, colname, colcard from syscat.columns where colcard > 0 and {}", same("rtrim(tabschema)", "tabname"))
             }
             Dialect::SqlServer => format!(

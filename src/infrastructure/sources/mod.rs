@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 
 use crate::application::ports::{Batches, Callable, Connect, JavaFunction, Source, SourceSettings, Writer};
-use crate::domain::dialect::Dialect;
+use crate::domain::dialect::{Ansi, Dialect};
 use crate::domain::types::{arrow_schema, type_args, ColType, Column, Filter, Key, Mapping, Table, WIDE_DECIMAL, X};
 use crate::domain::values::{BatchBuilder, Cells};
 

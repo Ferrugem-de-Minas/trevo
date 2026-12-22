@@ -44,17 +44,22 @@ pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<
     }
 }
 
+/// `1234`, with two decimals, is `12.34`.
+pub fn decimal_text(value: i128, scale: i8) -> Option<String> {
+    unscaled(&value.to_string(), scale)
+}
+
 /// A constant to store, for any type. An error when the database has no way to write it.
 pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, String> {
     let range = || "the date is outside the years 1000 to 9999".to_string();
     Ok(match (value, ty) {
         (Value::Null, _) => "NULL".into(),
         (Value::Int(v), ColType::Bool) => match dialect {
-            Postgres | Clickhouse | Ansi | Unknown(_) => (*v != 0).to_string(),
+            Postgres | Clickhouse | Ansi(_) | Unknown(_) => (*v != 0).to_string(),
             _ => v.to_string(),
         },
         (Value::Int(v), ColType::Date) => date(*v, dialect).ok_or_else(range)?,
-        (Value::Int(v), ColType::Time) if matches!(dialect, Ansi | Unknown(_)) && v % 1_000_000 == 0 => {
+        (Value::Int(v), ColType::Time) if matches!(dialect, Ansi(_) | Unknown(_)) && v % 1_000_000 == 0 => {
             format!("{{t '{}'}}", &time_text(*v)[..8])
         }
         (Value::Int(v), ColType::Time) => format!("'{}'", time_text(*v)),
@@ -107,7 +112,7 @@ fn date(days: i64, dialect: Dialect) -> Option<String> {
         Sqlite => Some(format!("'{text}'")),
         Documents => None,
         // The JDBC driver turns this into what its database takes.
-        Ansi | Unknown(_) => Some(format!("{{d '{text}'}}")),
+        Ansi(_) | Unknown(_) => Some(format!("{{d '{text}'}}")),
         _ => Some(format!("DATE '{text}'")),
     }
 }
@@ -120,9 +125,9 @@ fn timestamp(micros: i64, ty: ColType, dialect: Dialect) -> Option<String> {
         SqlServer if ty == ColType::Timestamp => Some(format!("CAST('{text}' AS datetime2(6))")),
         Sqlite => Some(format!("'{text}'")),
         Postgres | Mysql => Some(format!("TIMESTAMP '{text}'")),
-        Ansi | Unknown(_) if ty == ColType::Timestamp => Some(format!("{{ts '{text}'}}")),
+        Ansi(_) | Unknown(_) if ty == ColType::Timestamp => Some(format!("{{ts '{text}'}}")),
         Oracle if ty == ColType::Timestamp => Some(format!("TIMESTAMP '{text}'")),
-        Oracle | Ansi | Unknown(_) => Some(format!("TIMESTAMP '{text}+00:00'")),
+        Oracle | Ansi(_) | Unknown(_) => Some(format!("TIMESTAMP '{text}+00:00'")),
         SqlServer => Some(format!("CAST('{text}+00:00' AS datetimeoffset(6))")),
         _ => None,
     }

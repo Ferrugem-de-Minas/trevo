@@ -196,3 +196,64 @@ pub async fn estimates_agree(e: &Engine, sql: &str, factor: f64) -> Vec<String> 
     }
     wrong
 }
+
+/// What each database received.
+pub async fn sent(e: &Engine, sql: &str) -> String {
+    rows(e, &format!("explain analyze {sql}")).await.join("\n")
+}
+
+const TEXTS: [&str; 24] = [
+    "upper(T) = 'ABC'",
+    "upper(T) = 'AÇÃO'",
+    "upper(T) = 'JOSÉ'",
+    "lower(T) = 'ana'",
+    "lower(T) in ('ana', 'abc', 'josé')",
+    "upper(T) like 'A%'",
+    "upper(T) like '%N_'",
+    "T like 'A%'",
+    "T like '%a_'",
+    "trim(T) = 'x'",
+    "trim(T) = ''",
+    "ltrim(rtrim(T)) = 'Ana'",
+    "replace(T, 'a', 'b') = 'bnb'",
+    "replace(T, 'A', '') = 'na'",
+    "substr(T, 2) = 'na'",
+    "substr(T, 2, 1) = 'n'",
+    "left(T, 2) = 'Jo'",
+    "right(T, 2) = 'na'",
+    "T || '!' = 'Ana!'",
+    "upper(T || '-' || T) = 'ANA-ANA'",
+    "position('n' in T) = 2",
+    "position('A' in T) = 0",
+    "length(T) = 3",
+    "length(upper(T)) > 2",
+];
+
+/// The same rows come out whether the condition runs there or here.
+pub async fn texts_agree(e: &Engine, table: &str, column: &str, id: &str) {
+    for condition in TEXTS {
+        let condition = condition.replace('T', column);
+        let there = rows(e, &format!("select {id} from {table} where {condition} order by 1")).await;
+        // A LIMIT keeps the condition here.
+        let all = format!("(select * from {table} offset 0 limit 1000) x");
+        let here = rows(e, &format!("select {id} from {all} where {condition} order by 1")).await;
+        assert_eq!(there, here, "{table}: {condition}");
+    }
+}
+
+/// Dates and numbers over the table `tipos` that the tests of JDBC create.
+pub async fn numbers_agree(e: &Engine, alone: &Engine, source: &str) {
+    for query in [
+        "select id from T where year(d) = 2026 and month(d) = 2 and day(d) = 28",
+        "select id from T where hour(ts) = 13 and date_part('minute', ts) = 14 order by 1",
+        "select id from T where quarter(d) = 1 order by 1",
+        "select id from T where date_part('doy', d) = 59 or date_part('dow', d) = 1 order by 1",
+        "select id from T where i8 + 1 > 0 or n * 2 < 0 order by 1",
+        "select id from T where id % 2 = 1 and n + 0.5 > 1 order by 1",
+        "select id % 2 as k, count(*), sum(n * 2) from T group by 1 order by 1",
+        "select year(d) as y, count(*), max(id) from T group by 1 order by 1 nulls first",
+    ] {
+        let sql = query.replace('T', &format!("{source}.tipos"));
+        assert_eq!(rows(e, &sql).await, rows(alone, &sql).await, "{sql}");
+    }
+}

@@ -127,6 +127,13 @@ async fn everything(name: &'static str, table: &'static str, expected: [&str; 2]
     let queries = common::sources_agree(&e, &apart, &[table]).await;
     assert!(filters > 100 && queries > 100, "only {filters} and {queries}");
 
+    for column in ["vc", "txt"] {
+        common::texts_agree(&e, table, column, "id").await;
+    }
+    common::numbers_agree(&e, &apart, name).await;
+    let plan = common::sent(&e, &format!("select id from {table} where upper(vc) = 'ABC'")).await;
+    assert!(plan.contains("upper("), "{plan}");
+
     let mut wrong = vec![];
     for sql in [
         format!("select * from {table} where id < 3"),

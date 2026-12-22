@@ -78,9 +78,18 @@ pub struct Settings {
 }
 
 /// A function of the user.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FunctionSettings {
+    /// How Trevo computes it, if it can.
+    pub local: Option<Definition>,
+    /// How to write it in the SQL of a database, by the name of the source or by
+    /// `Dialect::name`.
+    pub at: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub enum FunctionSettings {
-    /// Its definition in SQL, with the arguments as $1, $2...
+pub enum Definition {
+    /// In SQL, with the arguments as $1, $2...
     Sql(String),
     Java(JavaFunction),
 }

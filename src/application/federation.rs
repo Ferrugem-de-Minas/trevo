@@ -18,7 +18,7 @@ use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::expr::{AggregateFunction, Alias, Cast};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{Aggregate, Expr, Join, LogicalPlan, LogicalPlanBuilder, Sort};
+use datafusion::logical_expr::{Aggregate, Expr, ExprSchemable, Join, LogicalPlan, LogicalPlanBuilder, Sort};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::prelude::col;
@@ -164,10 +164,8 @@ fn query(plan: &LogicalPlan) -> Option<Query> {
         }
         LogicalPlan::SubqueryAlias(alias) => query(&alias.input),
         LogicalPlan::Projection(p) => {
-            let mut q = query(&p.input)?;
-            let picked = p.expr.iter().map(|e| position(e, p.input.schema())).collect::<Option<Vec<_>>>()?;
-            q.columns = picked.into_iter().map(|i| q.columns[i].clone()).collect();
-            Some(q)
+            let exprs: Vec<_> = p.expr.iter().map(plain).collect();
+            columns(query(&p.input)?, p.input.schema(), &exprs)
         }
         LogicalPlan::Filter(f) => {
             let mut q = query(&f.input)?;
@@ -185,6 +183,40 @@ fn query(plan: &LogicalPlan) -> Option<Query> {
         LogicalPlan::Aggregate(aggregate) => self::aggregate(aggregate),
         _ => None,
     }
+}
+
+fn plain(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Alias(alias) => plain(&alias.expr),
+        other => other,
+    }
+}
+
+/// The same rows with only these columns, some of which may need to be calculated.
+fn columns(mut q: Query, schema: &DFSchema, exprs: &[&Expr]) -> Option<Query> {
+    let dialect = q.dialect();
+    let mut calculated = false;
+    let mut select = vec![];
+    for e in exprs {
+        if let Some(i) = position(e, schema) {
+            select.push((q.sql(i), q.columns[i].clone()));
+            continue;
+        }
+        calculated = true;
+        let props = ExecutionProps::new();
+        let physical = create_physical_expr(e, schema, &props, &PhysicalPlanningContext::default()).ok()?;
+        let translator = Translator { columns: &q.columns, dialect, trust: Trust::Exact };
+        let made = translator.operand(&physical).filter(|o| o.exact && !o.bytes && !o.uuid && o.guards.is_empty())?;
+        let map = dialect.result(made.ty)?;
+        let column = Column { name: String::new(), real: None, native: String::new(), nullable: true, pk: None, map };
+        select.push((dialect.computed(&made.sql, made.ty), column));
+    }
+    if calculated {
+        let rows = q.rows;
+        return Some(q.wrap(select, "", rows));
+    }
+    q.columns = select.into_iter().map(|(_, column)| column).collect();
+    Some(q)
 }
 
 /// Which column of the input the expression is, if it is nothing more than that.
@@ -242,13 +274,20 @@ fn join(join: &Join) -> Option<Query> {
 }
 
 fn aggregate(aggregate: &Aggregate) -> Option<Query> {
-    let input = query(&aggregate.input)?;
     let schema = aggregate.input.schema();
+    // What the groups and the functions need, once each.
+    let mut needed: Vec<&Expr> = vec![];
+    for e in aggregate.group_expr.iter().map(plain).chain(aggregate.aggr_expr.iter().filter_map(|e| argument(e, schema))) {
+        if !needed.contains(&e) {
+            needed.push(e);
+        }
+    }
+    let input = columns(query(&aggregate.input)?, schema, &needed)?;
     let mut select = vec![];
     let mut groups = vec![];
     let mut backs = vec![];
     for e in &aggregate.group_expr {
-        let i = position(e, schema)?;
+        let i = needed.iter().position(|n| *n == plain(e))?;
         let key = input.columns[i].map.key.clone()?;
         let sql = at(&key.expr, &input.sql(i));
         groups.push(sql.clone());
@@ -257,7 +296,7 @@ fn aggregate(aggregate: &Aggregate) -> Option<Query> {
     }
     for (e, field) in aggregate.aggr_expr.iter().zip(aggregate.schema.fields().iter().skip(groups.len())) {
         backs.push(X.into());
-        select.push(function(e, schema, &input, field.data_type())?);
+        select.push(function(e, schema, &needed, &input, field.data_type())?);
     }
     let rows = if groups.is_empty() { Some(1) } else { input.rows.map(|r| r / 10 + 1) };
     let tail = if groups.is_empty() { String::new() } else { format!(" GROUP BY {}", groups.join(", ")) };
@@ -270,9 +309,23 @@ fn aggregate(aggregate: &Aggregate) -> Option<Query> {
     Some(grouped.wrap(again, "", rows))
 }
 
-fn function(expr: &Expr, schema: &DFSchema, input: &Query, output: &DataType) -> Option<(String, Column)> {
+/// What an aggregate function is calculated over, when it is not a constant.
+fn argument<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<&'a Expr> {
+    let Expr::AggregateFunction(call) = plain(expr) else { return None };
+    match call.params.args.first()? {
+        Expr::Literal(..) => None,
+        // The plan widens integers before adding them up.
+        Expr::Cast(Cast { expr, field }) if matches!(field.data_type(), DataType::Int64 | DataType::Float64) => {
+            let integer = matches!(expr.get_type(schema), Ok(DataType::Int16 | DataType::Int32 | DataType::Int64));
+            Some(if integer { expr } else { &call.params.args[0] })
+        }
+        other => Some(other),
+    }
+}
+
+fn function(expr: &Expr, schema: &DFSchema, needed: &[&Expr], input: &Query, output: &DataType) -> Option<(String, Column)> {
     let call = match expr {
-        Expr::Alias(alias) => return function(&alias.expr, schema, input, output),
+        Expr::Alias(alias) => return function(&alias.expr, schema, needed, input, output),
         Expr::AggregateFunction(call) => call,
         _ => return None,
     };
@@ -283,12 +336,13 @@ fn function(expr: &Expr, schema: &DFSchema, input: &Query, output: &DataType) ->
     let q = input.dialect();
     let column = |map: Mapping| Column { name: String::new(), real: None, native: String::new(), nullable: true, pk: None, map };
     let ty = ColType::from_arrow(output);
+    let position = || needed.iter().position(|n| Some(*n) == argument(expr, schema));
     let [arg] = &params.args[..] else { return None };
     if func.name() == "count" {
         let sql = match arg {
             Expr::Literal(v, _) if !v.is_null() && !params.distinct => "count(*)".into(),
             _ => {
-                let i = position(arg, schema)?;
+                let i = position()?;
                 let map = &input.columns[i].map;
                 if !map.null_filter {
                     return None;
@@ -304,14 +358,7 @@ fn function(expr: &Expr, schema: &DFSchema, input: &Query, output: &DataType) ->
     if params.distinct {
         return None;
     }
-    // The plan widens integers before adding them up.
-    let arg = match arg {
-        Expr::Cast(Cast { expr, field }) if matches!(field.data_type(), DataType::Int64 | DataType::Float64) => {
-            let i = position(expr, schema)?;
-            matches!(input.columns[i].ty(), ColType::Int16 | ColType::Int32 | ColType::Int64).then_some(i)?
-        }
-        other => position(other, schema)?,
-    };
+    let arg = position()?;
     let c = &input.columns[arg];
     // A value the database orders or adds in its own way stays here.
     let ordered = c.map.null_filter && c.map.filter == Filter::Expr(X.into());

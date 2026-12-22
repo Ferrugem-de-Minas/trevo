@@ -10,8 +10,8 @@ pub enum Dialect {
     Clickhouse,
     Oracle,
     SqlServer,
-    /// Db2, H2, HSQLDB, Derby and others that follow the standard closely.
-    Ansi,
+    /// One of those that follow the standard closely.
+    Ansi(Ansi),
     /// A database Trevo knows nothing about except what it uses to quote names,
     /// reached through its JDBC driver.
     Unknown(char),
@@ -22,7 +22,36 @@ pub enum Dialect {
     Documents,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ansi {
+    Db2,
+    H2,
+    Hsqldb,
+    Derby,
+    Other,
+}
+
 impl Dialect {
+    /// How the configuration calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Dialect::Postgres => "postgres",
+            Dialect::Mysql => "mysql",
+            Dialect::Sqlite => "sqlite",
+            Dialect::Clickhouse => "clickhouse",
+            Dialect::Oracle => "oracle",
+            Dialect::SqlServer => "sqlserver",
+            Dialect::Ansi(Ansi::Db2) => "db2",
+            Dialect::Ansi(Ansi::H2) => "h2",
+            Dialect::Ansi(Ansi::Hsqldb) => "hsqldb",
+            Dialect::Ansi(Ansi::Derby) => "derby",
+            Dialect::Ansi(Ansi::Other) => "ansi",
+            Dialect::Unknown(_) => "other",
+            Dialect::Cassandra => "cassandra",
+            Dialect::Documents => "documents",
+        }
+    }
+
     /// The dialect for the name a JDBC driver gives, or that the user wrote.
     pub fn from_product(name: &str, quote: char) -> Dialect {
         let name = name.to_lowercase();
@@ -31,8 +60,16 @@ impl Dialect {
             Dialect::Oracle
         } else if has(&["sql server", "sqlserver"]) {
             Dialect::SqlServer
-        } else if name.starts_with("ansi") || name.starts_with("db2") || has(&["h2", "hsql", "derby"]) {
-            Dialect::Ansi
+        } else if name.starts_with("db2") {
+            Dialect::Ansi(Ansi::Db2)
+        } else if has(&["hsql"]) {
+            Dialect::Ansi(Ansi::Hsqldb)
+        } else if has(&["h2"]) {
+            Dialect::Ansi(Ansi::H2)
+        } else if has(&["derby"]) {
+            Dialect::Ansi(Ansi::Derby)
+        } else if name.starts_with("ansi") {
+            Dialect::Ansi(Ansi::Other)
         } else if has(&["cassandra"]) {
             Dialect::Cassandra
         } else {
@@ -73,7 +110,7 @@ impl Dialect {
     pub fn limit(self, n: usize) -> (String, String) {
         match self {
             Dialect::SqlServer => (format!("TOP ({n}) "), String::new()),
-            Dialect::Oracle | Dialect::Ansi => (String::new(), format!(" FETCH FIRST {n} ROWS ONLY")),
+            Dialect::Oracle | Dialect::Ansi(_) => (String::new(), format!(" FETCH FIRST {n} ROWS ONLY")),
             // The driver is told to stop instead.
             Dialect::Unknown(_) | Dialect::Documents | Dialect::Cassandra => Default::default(),
             _ => (String::new(), format!(" LIMIT {n}")),
@@ -83,19 +120,31 @@ impl Dialect {
     /// What an aggregation gives back: a value that has no declared column.
     pub fn result(self, ty: ColType) -> Option<Mapping> {
         let select = match (self, ty) {
-            (Dialect::Postgres, ColType::Int64) => format!("{X}::int8"),
+            (Dialect::Postgres, ColType::Int32 | ColType::Int64) => format!("{X}::int8"),
             (Dialect::Postgres, ColType::Float64) => format!("{X}::float8"),
             (Dialect::Postgres, ColType::Decimal(..)) => format!("{X}::text"),
-            (Dialect::Mysql, ColType::Int64) => format!("CAST({X} AS SIGNED)"),
+            (Dialect::Mysql, ColType::Int32 | ColType::Int64) => format!("CAST({X} AS SIGNED)"),
             (Dialect::Mysql, ColType::Float64) => format!("({X} + 0e0)"),
             (Dialect::Mysql, ColType::Decimal(..)) => format!("CONVERT({X} USING utf8mb4)"),
             (Dialect::Clickhouse, ColType::Int64) => format!("toInt64({X})"),
-            (_, ColType::Int64 | ColType::Float64 | ColType::Decimal(..)) => X.to_string(),
+            (Dialect::Clickhouse, ColType::Int32) => format!("toInt32({X})"),
+            (_, ColType::Int32 | ColType::Int64 | ColType::Float64 | ColType::Decimal(..)) => X.to_string(),
             _ => return None,
         };
         let filter = if ty == ColType::Float64 { Filter::No } else { Filter::Expr(X.into()) };
         let key = if ty == ColType::Float64 { None } else { Key::plain() };
         Some(Mapping::new(ty, &select, filter, key))
+    }
+
+    /// An expression as a column of type `ty`: a part of a date, for example, is not always an integer.
+    pub fn computed(self, sql: &str, ty: ColType) -> String {
+        let name = match (self, ty) {
+            (Dialect::Mysql | Dialect::Clickhouse | Dialect::Oracle, _) => return sql.into(),
+            (_, ColType::Int32) => "int",
+            (_, ColType::Int64) => "bigint",
+            _ => return sql.into(),
+        };
+        format!("CAST({sql} AS {name})")
     }
 
     /// An aggregate function over `arg`, in a form that gives what Trevo would.
@@ -194,7 +243,7 @@ mod tests {
     #[test]
     fn products() {
         assert_eq!(Dialect::from_product("Microsoft SQL Server", '['), Dialect::SqlServer);
-        assert_eq!(Dialect::from_product("DB2/LINUXX8664", '"'), Dialect::Ansi);
+        assert_eq!(Dialect::from_product("DB2/LINUXX8664", '"'), Dialect::Ansi(Ansi::Db2));
         assert_eq!(Dialect::from_product("Teradata", '"'), Dialect::Unknown('"'));
     }
 

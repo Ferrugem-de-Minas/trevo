@@ -1,24 +1,31 @@
-//! `np('table', 'expression')`: a piece of the SQL of a database in the middle of
-//! a query. The table is replaced by one that has the expression as one more column.
+//! Pieces of the SQL of a database in the middle of a query: what `np('table',
+//! 'expression')` says, and the functions that Trevo doesn't have but the
+//! database may. The table is replaced by one that has the expression as one
+//! more column.
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
-    self, visit_expressions_mut, ExcludeSelectItem, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName,
-    SelectItem, SetExpr, TableFactor, VisitMut, VisitorMut,
+    self, visit_expressions, visit_expressions_mut, ExcludeSelectItem, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    Ident, ObjectName, SelectItem, SetExpr, TableFactor, Value, VisitMut, VisitorMut,
 };
-use datafusion::sql::sqlparser::dialect::GenericDialect;
-use datafusion::sql::sqlparser::parser::Parser;
 
 use super::catalog::{Members, HOME};
+use super::syntax;
 use crate::domain::dialect::Dialect;
+use crate::domain::types::Table;
 
 pub struct Native<'a> {
     pub members: &'a Members,
     pub catalog: String,
     pub schema: String,
+    /// Functions of the user, and how each database writes them.
+    pub translations: &'a BTreeMap<String, BTreeMap<String, String>>,
+    /// Whether Trevo has a function with this name.
+    pub known: &'a dyn Fn(&str) -> bool,
     /// How many columns were made, so that no two have the same name.
     pub made: usize,
 }
@@ -30,6 +37,7 @@ struct Place {
     source: String,
     dialect: Dialect,
     from: String,
+    table: Arc<Table>,
     /// Expression -> name of its column.
     columns: BTreeMap<String, String>,
 }
@@ -76,7 +84,7 @@ fn factors(select: &mut ast::Select) -> impl Iterator<Item = &mut TableFactor> {
     select.from.iter_mut().flat_map(|t| std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation)))
 }
 
-fn fold(i: &Ident) -> String {
+pub fn fold(i: &Ident) -> String {
     if i.quote_style.is_some() {
         i.value.clone()
     } else {
@@ -87,15 +95,31 @@ fn fold(i: &Ident) -> String {
 impl Native<'_> {
     pub fn apply(&mut self, statement: &mut Statement) -> Result<(), String> {
         match statement {
+            Statement::Statement(s) => match VisitMut::visit(s.as_mut(), self) {
+                ControlFlow::Break(e) => Err(e),
+                ControlFlow::Continue(()) => Ok(()),
+            },
+            Statement::Explain(e) => self.apply(&mut e.statement),
+            _ => Ok(()),
+        }
+    }
+
+    /// Complains about what is left after `apply`.
+    pub fn check(&self, statement: &mut Statement) -> Result<(), String> {
+        match statement {
             Statement::Statement(s) => {
-                if let ControlFlow::Break(e) = VisitMut::visit(s.as_mut(), self) {
-                    return Err(e);
-                }
                 // The ones that no FROM has explained.
-                let rest = visit_expressions_mut(s.as_mut(), |e| match call(e) {
+                let rest = visit_expressions_mut(s.as_mut(), |e| {
+                    match call(e) {
                     Some(Ok(c)) => ControlFlow::Break(format!("np(): the FROM has no table {} of a source", c.table)),
                     Some(Err(e)) => ControlFlow::Break(e),
-                    None => ControlFlow::Continue(()),
+                    None => match function(e).filter(|name| self.translations.contains_key(name) && !(self.known)(name)) {
+                        Some(name) => ControlFlow::Break(format!(
+                            "{name}() runs only in the databases that the configuration says, over the columns of one of their tables"
+                        )),
+                        None => ControlFlow::Continue(()),
+                    },
+                }
                 });
                 if let ControlFlow::Break(e) = rest {
                     Err(e)
@@ -103,7 +127,7 @@ impl Native<'_> {
                     Ok(())
                 }
             }
-            Statement::Explain(e) => self.apply(&mut e.statement),
+            Statement::Explain(e) => self.check(&mut e.statement),
             _ => Ok(()),
         }
     }
@@ -117,9 +141,9 @@ impl Native<'_> {
             let schema = schema.map_or_else(|| member.default_schema(), str::to_string);
             let found = member.tables.as_ref().ok()?.iter().find(|t| t.schema == schema && t.name == table)?.clone();
             let dialect = member.source.as_ref()?.dialect();
-            Some((source.to_string(), dialect, found.from(dialect)))
+            Some((source.to_string(), dialect, found.from(dialect), found))
         };
-        let (source, dialect, from) = match &parts[..] {
+        let (source, dialect, from, table) = match &parts[..] {
             [source, schema, table] => named(source, Some(schema), table),
             [first, table] => named(&self.catalog, Some(first), table).or_else(|| named(first, None, table)),
             [table] if self.catalog != HOME => named(&self.catalog, Some(&self.schema), table),
@@ -130,65 +154,31 @@ impl Native<'_> {
             Some(a) => a.name.clone(),
             None => name.0.last()?.as_ident()?.clone(),
         };
-        Some(Place { name, source, dialect, from, columns: BTreeMap::new() })
+        Some(Place { name, source, dialect, from, table, columns: BTreeMap::new() })
     }
 
     fn select(&mut self, select: &mut ast::Select, order: Option<&mut ast::OrderBy>) -> Result<(), String> {
         let mut places: Vec<Option<Place>> = factors(select).map(|f| self.place(f)).collect();
+        let mut calls = Calls { places: &mut places, native: self };
+        // The column is called what was written.
         for item in &mut select.projection {
-            if let SelectItem::UnnamedExpr(expr) = item {
-                if let Some(Ok(c)) = call(expr) {
-                    // The column is called what was written.
-                    let alias = Ident::with_quote('"', c.expression.replace('"', ""));
-                    *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
-                }
+            let SelectItem::UnnamedExpr(expr) = item else { continue };
+            let written = match call(expr) {
+                Some(Ok(c)) => c.expression,
+                _ => expr.to_string(),
+            };
+            let before = expr.clone();
+            if let ControlFlow::Break(e) = VisitMut::visit(expr, &mut calls) {
+                return Err(e);
+            }
+            if *expr != before {
+                let alias = Ident::with_quote('"', written.replace('"', ""));
+                *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
             }
         }
-        let mut replace = |e: &mut Expr| {
-            let c = match call(e) {
-                Some(Ok(c)) => c,
-                Some(Err(e)) => return ControlFlow::Break(e),
-                None => return ControlFlow::Continue(()),
-            };
-            let wanted = c.table.to_lowercase();
-            let mut found: Vec<&mut Place> =
-                places.iter_mut().flatten().filter(|p| fold(&p.name) == c.table || fold(&p.name) == wanted).collect();
-            if found.is_empty() {
-                found = places.iter_mut().flatten().filter(|p| p.source == wanted).collect();
-            }
-            let place = match &mut found[..] {
-                [] => return ControlFlow::Continue(()),
-                [one] => one,
-                _ => {
-                    return ControlFlow::Break(format!(
-                        "np(): the query has several tables called {}; use the name that FROM gives to one of them",
-                        c.table
-                    ))
-                }
-            };
-            if !place.dialect.takes_expressions() {
-                return ControlFlow::Break(format!("np(): the source {} has no expressions in SQL", place.source));
-            }
-            let made = &mut self.made;
-            let column = place.columns.entry(c.expression).or_insert_with(|| {
-                *made += 1;
-                format!("trevo_np_{made}")
-            });
-            let column = Expr::CompoundIdentifier(vec![place.name.clone(), Ident::new(column.clone())]);
-            *e = match c.cast {
-                None => column,
-                Some(ty) => match parse(&format!("CAST(x AS {ty})")) {
-                    Ok(Expr::Cast { kind, data_type, format, .. }) => {
-                        Expr::Cast { kind, expr: Box::new(column), data_type, format }
-                    }
-                    _ => return ControlFlow::Break(format!("np(): unknown type {ty:?}")),
-                },
-            };
-            ControlFlow::Continue(())
-        };
-        let mut result = visit_expressions_mut(select, &mut replace);
+        let mut result = VisitMut::visit(select, &mut calls);
         if let (ControlFlow::Continue(()), Some(order)) = (&result, order) {
-            result = visit_expressions_mut(order, &mut replace);
+            result = VisitMut::visit(order, &mut calls);
         }
         if let ControlFlow::Break(e) = result {
             return Err(e);
@@ -225,8 +215,235 @@ impl Native<'_> {
     }
 }
 
+/// Replaces the calls of a SELECT, from the outside in.
+struct Calls<'a, 'b> {
+    places: &'a mut Vec<Option<Place>>,
+    native: &'a mut Native<'b>,
+}
+
+impl VisitorMut for Calls<'_, '_> {
+    type Break = String;
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<String> {
+        let replaced = match call(e) {
+            Some(Ok(c)) => self.explicit(c),
+            Some(Err(e)) => Err(e),
+            None => Ok(self.foreign(e)),
+        };
+        match replaced {
+            Ok(Some(new)) => *e = new,
+            Ok(None) => {}
+            Err(e) => return ControlFlow::Break(e),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl Calls<'_, '_> {
+    fn explicit(&mut self, c: Call) -> Result<Option<Expr>, String> {
+        let wanted = c.table.to_lowercase();
+        let all = || self.places.iter().enumerate().filter_map(|(i, p)| Some((i, p.as_ref()?)));
+        let mut found: Vec<usize> =
+            all().filter(|(_, p)| fold(&p.name) == c.table || fold(&p.name) == wanted).map(|(i, _)| i).collect();
+        if found.is_empty() {
+            found = all().filter(|(_, p)| p.source == wanted).map(|(i, _)| i).collect();
+        }
+        let i = match found[..] {
+            [] => return Ok(None),
+            [one] => one,
+            _ => {
+                return Err(format!(
+                    "np(): the query has several tables called {}; use the name that FROM gives to one of them",
+                    c.table
+                ))
+            }
+        };
+        let place = self.places[i].as_ref().expect("found above");
+        if !place.dialect.takes_expressions() {
+            return Err(format!("np(): the source {} has no expressions in SQL", place.source));
+        }
+        let column = self.column(i, c.expression);
+        let Some(ty) = c.cast else { return Ok(Some(column)) };
+        match syntax::expression(&format!("CAST(x AS {ty})")) {
+            Ok(Expr::Cast { kind, data_type, format, .. }) => {
+                Ok(Some(Expr::Cast { kind, expr: Box::new(column), data_type, format }))
+            }
+            _ => Err(format!("np(): unknown type {ty:?}")),
+        }
+    }
+
+    /// The column of the new table that has the value of an expression.
+    fn column(&mut self, place: usize, expression: String) -> Expr {
+        let place = self.places[place].as_mut().expect("the caller found it");
+        let made = &mut self.native.made;
+        let column = place.columns.entry(expression).or_insert_with(|| {
+            *made += 1;
+            format!("trevo_np_{made}")
+        });
+        Expr::CompoundIdentifier(vec![place.name.clone(), Ident::new(column.clone())])
+    }
+
+    /// A function for the database: one that the user translated, or one that
+    /// Trevo doesn't know. `None` leaves it as it is.
+    fn foreign(&mut self, e: &Expr) -> Option<Expr> {
+        let name = function(e)?;
+        let translation = self.native.translations.get(&name);
+        if translation.is_none() && (self.native.known)(&name) {
+            return None;
+        }
+        let i = self.only_place(e)?;
+        let place = self.places[i].as_ref()?;
+        if !place.dialect.takes_expressions() {
+            return None;
+        }
+        let sql = match translation {
+            None => place.write(e)?,
+            Some(forms) => {
+                let form = forms.get(&place.source).or_else(|| forms.get(place.dialect.name()))?;
+                let Expr::Function(ast::Function { args: FunctionArguments::List(list), .. }) = e else { return None };
+                let args = list.args.iter().map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => place.write(e),
+                    _ => None,
+                });
+                fill(form, &args.collect::<Option<Vec<_>>>()?)
+            }
+        };
+        Some(self.column(i, sql))
+    }
+
+    /// The table that has all the columns of an expression.
+    fn only_place(&self, e: &Expr) -> Option<usize> {
+        let mut found = None;
+        let result = visit_expressions(e, |e| {
+            let here = match e {
+                Expr::Identifier(name) => {
+                    let name = fold(name);
+                    let mut having = (0..self.places.len())
+                        .filter(|i| self.places[*i].as_ref().is_some_and(|p| p.table.columns.iter().any(|c| c.name == name)));
+                    having.next().filter(|_| having.next().is_none())
+                }
+                Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                    let (table, column) = (fold(&parts[0]), fold(&parts[1]));
+                    self.places.iter().position(|p| {
+                        p.as_ref().is_some_and(|p| fold(&p.name) == table && p.table.columns.iter().any(|c| c.name == column))
+                    })
+                }
+                Expr::CompoundIdentifier(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => None,
+                _ => return ControlFlow::Continue(()),
+            };
+            match (here, found) {
+                (Some(here), None) => found = Some(here),
+                (Some(here), Some(before)) if here == before => {}
+                _ => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(())
+        });
+        if result.is_break() {
+            return None;
+        }
+        // Without columns, there must be no doubt about the database.
+        found.or_else(|| (self.places.len() == 1 && self.places[0].is_some()).then_some(0))
+    }
+}
+
+/// `$1` becomes the first argument, and so on.
+fn fill(form: &str, args: &[String]) -> String {
+    let mut sql = form.to_string();
+    // From the last one, because $1 is the beginning of $10.
+    for (i, arg) in args.iter().enumerate().rev() {
+        sql = sql.replace(&format!("${}", i + 1), &format!("({arg})"));
+    }
+    sql
+}
+
+/// The name of the function that an expression calls.
+fn function(e: &Expr) -> Option<String> {
+    let Expr::Function(f) = e else { return None };
+    let [part] = &f.name.0[..] else { return None };
+    (f.over.is_none()).then(|| part.as_ident().map(fold)).flatten()
+}
+
+impl Place {
+    /// How the SQL of the database calls the table. Without quotes when they are
+    /// not needed, because the expression may use the name too.
+    fn alias(&self) -> String {
+        let name = fold(&self.name);
+        let simple =
+            name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if simple {
+            name
+        } else {
+            self.dialect.quote(&name)
+        }
+    }
+
+    /// An expression over this table, with the names and the texts as its database wants them.
+    fn write(&self, e: &Expr) -> Option<String> {
+        let mut e = e.clone();
+        let raw = |sql: String| Expr::Identifier(Ident::new(sql));
+        let result = visit_expressions_mut(&mut e, |e| {
+            let new = match e {
+                Expr::Identifier(name) => self.reference(&fold(name)),
+                Expr::CompoundIdentifier(parts) => parts.last().and_then(|name| self.reference(&fold(name))),
+                Expr::Value(v) => match &v.value {
+                    Value::SingleQuotedString(text) => Some(self.dialect.string(text)),
+                    // A parameter would need its value.
+                    Value::Placeholder(_) => None,
+                    _ => return ControlFlow::Continue(()),
+                },
+                _ => return ControlFlow::Continue(()),
+            };
+            match new {
+                Some(new) => *e = raw(new),
+                None => return ControlFlow::Break(()),
+            }
+            ControlFlow::Continue(())
+        });
+        result.is_continue().then(|| e.to_string())
+    }
+
+    fn reference(&self, column: &str) -> Option<String> {
+        let column = self.table.columns.iter().find(|c| c.name == column)?;
+        Some(format!("{}.{}", self.alias(), column.quoted(self.dialect)))
+    }
+}
+
 impl VisitorMut for Native<'_> {
     type Break = String;
+
+    /// `FROM np('source', '(select ...)', 'columns')` is another way to write `remote()`.
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<String> {
+        let TableFactor::Table { name, alias, args: Some(args), .. } = factor else { return ControlFlow::Continue(()) };
+        let is_np = name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| fold(i) == "np");
+        if !is_np {
+            return ControlFlow::Continue(());
+        }
+        let texts = args.args.iter().map(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => v.value.clone().into_string(),
+            _ => None,
+        });
+        let texts: Option<Vec<String>> = texts.collect();
+        let (source, sql, columns) = match texts.as_deref() {
+            Some([source, sql]) => (source, sql, "*"),
+            Some([source, sql, columns]) => (source, sql, columns.as_str()),
+            _ => return ControlFlow::Break("np() in a FROM takes constant texts: np('source', 'query', 'columns')".into()),
+        };
+        // The name of a source has no capitals, unless it was written with them.
+        let source = if self.members.get(source).is_some() { source.clone() } else { source.to_lowercase() };
+        let mut sql = sql.trim();
+        while let Some(inner) = sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')).filter(|s| balanced(s)) {
+            sql = inner.trim();
+        }
+        let query = format!("SELECT * FROM (SELECT {columns} FROM remote({}, {}))", quoted(&source), quoted(sql));
+        match (syntax::table(&query), alias.take()) {
+            (Ok(TableFactor::Derived { lateral, subquery, sample, .. }), alias) => {
+                *factor = TableFactor::Derived { lateral, subquery, sample, alias };
+                ControlFlow::Continue(())
+            }
+            (Ok(_), _) => ControlFlow::Break("np(): can't write the query".into()),
+            (Err(e), _) => ControlFlow::Break(format!("np(): {e}")),
+        }
+    }
 
     // After the queries inside it, whose own tables come first.
     fn post_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<String> {
@@ -242,27 +459,30 @@ impl VisitorMut for Native<'_> {
     }
 }
 
-fn parse(sql: &str) -> Result<Expr, String> {
-    let mut parser = Parser::new(&GenericDialect {}).try_with_sql(sql).map_err(|e| e.to_string())?;
-    let expr = parser.parse_expr().map_err(|e| e.to_string())?;
-    parser.expect_token(&datafusion::sql::sqlparser::tokenizer::Token::EOF).map_err(|e| e.to_string())?;
-    Ok(expr)
+/// Whether each parenthesis closes one opened before it.
+fn balanced(sql: &str) -> bool {
+    let mut depth = 0;
+    for c in sql.chars() {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        if depth < 0 {
+            return false;
+        }
+    }
+    depth == 0
+}
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// `remote('sales', 'SELECT o.*, (expression) AS trevo_np_1 FROM orders o') AS o`
 fn table(place: &Place) -> Result<TableFactor, String> {
-    let q = place.dialect;
-    // Without quotes when they are not needed, because the expression may use the name too.
-    let simple =
-        |n: &str| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    let name = fold(&place.name);
-    let name = if simple(&name) { name } else { q.quote(&name) };
+    let name = place.alias();
     let columns: Vec<String> = place.columns.iter().map(|(e, c)| format!("(\n{e}\n) AS {c}")).collect();
     let sql = format!("SELECT {name}.*, {} FROM {} {name}", columns.join(", "), place.from);
-    let quoted = |t: &str| format!("'{}'", t.replace('\'', "''"));
-    let whole = format!("SELECT * FROM remote({}, {}) AS {}", quoted(&place.source), quoted(&sql), place.name);
-    let mut statements = Parser::parse_sql(&GenericDialect {}, &whole).map_err(|e| e.to_string())?;
-    let Some(ast::Statement::Query(query)) = statements.pop() else { return Err("np(): can't write the query".into()) };
-    let SetExpr::Select(select) = *query.body else { return Err("np(): can't write the query".into()) };
-    Ok(select.from.into_iter().next().ok_or("np(): can't write the query")?.relation)
+    syntax::table(&format!("SELECT * FROM remote({}, {}) AS {}", quoted(&place.source), quoted(&sql), place.name))
 }

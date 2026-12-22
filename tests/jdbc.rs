@@ -174,3 +174,18 @@ async fn explain_gives_up_on_a_long_count() {
                    where executing_statement like ''%system_range(1, 1000000000000)%'' and executing_statement not like ''%sessions%''')";
     assert_eq!(rows(&e, running).await, ["0"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_run_there() {
+    let Some((e, apart)) = sessions("funcoes").await else { return };
+    for source in SOURCES {
+        for column in ["vc", "ch", "txt"] {
+            common::texts_agree(&e, &format!("{source}.tipos"), column, "id").await;
+        }
+        common::numbers_agree(&e, &apart, source).await;
+    }
+    for source in ["h2", "hsqldb"] {
+        let plan = common::sent(&e, &format!("select id from {source}.tipos where upper(vc) = 'ABC'")).await;
+        assert!(plan.contains("upper(\"VC\") = 'ABC' OR regexp_"), "{plan}");
+    }
+}

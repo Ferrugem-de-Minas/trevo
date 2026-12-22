@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use super::secrets;
-use crate::application::ports::{FunctionSettings, JavaFunction, JdbcSettings, Settings, SourceSettings, DEFAULT_MEMORY_MB};
+use crate::application::ports::{
+    Definition, FunctionSettings, JavaFunction, JdbcSettings, Settings, SourceSettings, DEFAULT_MEMORY_MB,
+};
 use crate::domain::types::ColType;
 
 /// The file as it is written.
@@ -34,17 +36,20 @@ pub struct Config {
     pub functions: BTreeMap<String, Function>,
 }
 
-/// Its definition in SQL, or where its class is.
+/// Its definition in SQL, or a table when there is more to say.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged, expecting = "a function must be a text in SQL or a table with class, jar, returns and aggregate")]
+#[serde(untagged, expecting = "a function must be a text in SQL or a table with sql, at, class, jar, returns and aggregate")]
 pub enum Function {
     Sql(String),
-    Java(Java),
+    Full(Definitions),
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct Java {
+pub struct Definitions {
+    pub sql: String,
+    /// The same function in the SQL of each database: `{ oracle = "soundex($1)" }`.
+    pub at: BTreeMap<String, String>,
     pub class: String,
     pub jar: Jars,
     pub returns: String,
@@ -53,21 +58,25 @@ pub struct Java {
 
 impl Function {
     fn settings(self) -> Result<FunctionSettings, String> {
-        let java = match self {
-            Function::Sql(body) => return Ok(FunctionSettings::Sql(body)),
-            Function::Java(java) => java,
+        let full = match self {
+            Function::Sql(body) => return Ok(FunctionSettings { local: Some(Definition::Sql(body)), at: BTreeMap::new() }),
+            Function::Full(full) => full,
         };
-        if java.class.is_empty() {
-            return Err("it has no class".into());
-        }
-        Ok(FunctionSettings::Java(JavaFunction {
-            jars: java.jar.paths(),
-            returns: ColType::parse(&java.returns).ok_or_else(|| {
-                format!("returns must be a type such as text, bigint or decimal(10, 2), not {:?}", java.returns)
-            })?,
-            class: java.class,
-            aggregate: java.aggregate,
-        }))
+        let local = match (full.sql.is_empty(), full.class.is_empty()) {
+            (false, false) => return Err("it has both sql and class".into()),
+            (false, true) => Some(Definition::Sql(full.sql)),
+            (true, true) if full.at.is_empty() => return Err("it has no sql, class or at".into()),
+            (true, true) => None,
+            (true, false) => Some(Definition::Java(JavaFunction {
+                jars: full.jar.paths(),
+                returns: ColType::parse(&full.returns).ok_or_else(|| {
+                    format!("returns must be a type such as text, bigint or decimal(10, 2), not {:?}", full.returns)
+                })?,
+                class: full.class,
+                aggregate: full.aggregate,
+            })),
+        };
+        Ok(FunctionSettings { local, at: full.at })
     }
 }
 
@@ -78,7 +87,7 @@ impl Config {
     pub fn from_pairs(pairs: &[(String, String)]) -> Result<Settings, String> {
         let mut config = Config::of(BTreeMap::new());
         let mut sources: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        let mut java: BTreeMap<String, Java> = BTreeMap::new();
+        let mut tables: BTreeMap<String, Definitions> = BTreeMap::new();
         for (key, value) in pairs {
             let bad = || format!("the property {key} can't be {value:?}");
             match key.split_once('.') {
@@ -91,12 +100,16 @@ impl Config {
                         config.functions.insert(rest.into(), Function::Sql(value.clone()));
                     }
                     Some((name, option)) => {
-                        let java = java.entry(name.to_string()).or_default();
-                        match option {
-                            "class" => java.class = value.clone(),
-                            "jar" => java.jar = Jars::Many(list(value)),
-                            "returns" => java.returns = value.clone(),
-                            "aggregate" => java.aggregate = value.trim().parse().map_err(|_| bad())?,
+                        let table = tables.entry(name.to_string()).or_default();
+                        match (option, option.strip_prefix("at.")) {
+                            ("sql", _) => table.sql = value.clone(),
+                            ("class", _) => table.class = value.clone(),
+                            ("jar", _) => table.jar = Jars::Many(list(value)),
+                            ("returns", _) => table.returns = value.clone(),
+                            ("aggregate", _) => table.aggregate = value.trim().parse().map_err(|_| bad())?,
+                            (_, Some(place)) => {
+                                table.at.insert(place.into(), value.clone());
+                            }
                             _ => return Err(format!("unknown property {key}")),
                         }
                     }
@@ -110,7 +123,7 @@ impl Config {
                 },
             }
         }
-        config.functions.extend(java.into_iter().map(|(name, java)| (name, Function::Java(java))));
+        config.functions.extend(tables.into_iter().map(|(name, table)| (name, Function::Full(table))));
         for (name, options) in sources {
             let source = Source::from_pairs(&options).map_err(|e| format!("source {name}: {e}"))?;
             config.sources.insert(name, Entry::Full(source));
@@ -394,11 +407,15 @@ mod tests {
         .unwrap();
         let a = &c.sources["a"];
         assert!(a.writable && a.jdbc.driver == ["x.jar", "y.jar"] && a.jdbc.properties["a.b"] == "c");
-        assert!(c.cache.as_secs() == 5 && c.functions["dobro"] == FunctionSettings::Sql("$1 * 2".into()));
+        assert!(
+            c.cache.as_secs() == 5
+                && c.functions["dobro"]
+                    == FunctionSettings { local: Some(Definition::Sql("$1 * 2".into())), ..Default::default() }
+        );
         let soundex = |returns| {
             [("source.a", "x"), ("function.som.class", "a.B"), ("function.som.jar", "x.jar"), ("function.som.returns", returns)]
         };
-        let FunctionSettings::Java(java) = &pairs(&soundex("decimal(10,2)")).unwrap().functions["som"] else { panic!() };
+        let Some(Definition::Java(java)) = &pairs(&soundex("decimal(10,2)")).unwrap().functions["som"].local else { panic!() };
         assert!(java.jars == ["x.jar"] && java.returns == ColType::Decimal(10, 2) && !java.aggregate);
         assert!(pairs(&soundex("numero")).is_err());
         for wrong in [("source.a.writeable", "true"), ("source.b.writable", "true"), ("cache", "5"), ("cache_seconds", "x")] {
