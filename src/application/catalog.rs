@@ -26,6 +26,7 @@ use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder,
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
 
+use super::kept::{self, KeptTable};
 use super::ports::Source;
 use super::scan::Scan;
 use crate::domain::types::{arrow_schema, ColType, Column, Mapping, Table};
@@ -48,7 +49,7 @@ impl Member {
 
 /// The sources of a session, which may change while it is open.
 #[derive(Debug, Default)]
-pub struct Members(RwLock<BTreeMap<String, Arc<Member>>>);
+pub struct Members(RwLock<BTreeMap<String, Arc<Member>>>, RwLock<BTreeMap<String, Arc<KeptTable>>>);
 
 impl Members {
     pub fn get(&self, name: &str) -> Option<Arc<Member>> {
@@ -67,6 +68,27 @@ impl Members {
         self.0.write().unwrap().insert(member.name.clone(), member);
     }
 
+    /// A table that the program gave.
+    pub fn kept(&self, name: &str) -> Option<Arc<KeptTable>> {
+        self.1.read().unwrap().get(name).cloned()
+    }
+
+    pub fn keep(&self, name: &str, table: KeptTable) {
+        self.1.write().unwrap().insert(name.into(), Arc::new(table));
+    }
+
+    pub fn all_kept(&self) -> Vec<(String, Arc<KeptTable>)> {
+        self.1.read().unwrap().iter().map(|(name, table)| (name.clone(), table.clone())).collect()
+    }
+
+    pub fn drop_all_kept(&self) {
+        self.1.write().unwrap().clear();
+    }
+
+    pub fn drop_kept(&self, name: &str) -> bool {
+        self.1.write().unwrap().remove(name).is_some()
+    }
+
     pub fn remove(&self, name: &str) -> bool {
         self.0.write().unwrap().remove(name).is_some()
     }
@@ -74,6 +96,9 @@ impl Members {
 
 /// The catalog where `source.table` is looked up.
 pub const HOME: &str = "trevo";
+
+/// The schema of `HOME` with the tables that the program gave.
+pub const KEPT: &str = "public";
 
 /// One catalog per source, plus `HOME`.
 #[derive(Debug)]
@@ -130,7 +155,29 @@ impl CatalogProvider for Catalog {
                 return Some(of(m, name.into()));
             }
         }
-        self.members.get(name).map(|m| of(&m, m.default_schema()))
+        let source = self.members.get(name).map(|m| of(&m, m.default_schema()));
+        source.or_else(|| {
+            let own = self.member.is_none() && name == KEPT;
+            own.then(|| Arc::new(KeptSchema(self.members.clone())) as Arc<dyn SchemaProvider>)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct KeptSchema(Arc<Members>);
+
+#[async_trait]
+impl SchemaProvider for KeptSchema {
+    fn table_names(&self) -> Vec<String> {
+        self.0 .1.read().unwrap().keys().cloned().collect()
+    }
+
+    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        self.0.kept(name).map(|table| kept::provider(&table)).transpose()
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.0.kept(name).is_some()
     }
 }
 

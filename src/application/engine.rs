@@ -1,7 +1,9 @@
 //! A session: the connected sources and the queries over them.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::compute::concat_batches;
@@ -9,20 +11,21 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::ScalarValue;
 use datafusion::error::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::{execute_stream, ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement;
 use futures::{StreamExt, TryStreamExt};
 
 use super::cache::{self, Cache, Kept};
 use super::catalog::{Catalogs, Member, Members, RemoteFunction, HOME};
-use super::estimates;
+use super::estimates::{self, Step};
 use super::external::{self, External};
 use super::federation::RunAtSource;
 use super::functions::Functions;
+use super::kept::KeptTable;
 use super::memory::Memory;
 use super::names::Names;
 use super::native::Native;
@@ -32,12 +35,44 @@ use super::writes;
 
 const ONLY_QUERIES: &str = "this statement changes data, and only queries are allowed here";
 
-pub struct Engine {
-    ctx: SessionContext,
+/// How to run one statement.
+#[derive(Default)]
+pub struct Options {
+    pub params: Vec<ScalarValue>,
+    pub max_rows: Option<usize>,
+    pub only_queries: bool,
+    /// Instead of what the configuration says.
+    pub run_at_source: Option<bool>,
+    /// Keeps the plan, for whoever wants to know how far it is.
+    pub watch: Option<Arc<Watch>>,
+}
+
+/// The plan of a query that is running.
+#[derive(Default)]
+pub struct Watch(Mutex<Option<Arc<dyn ExecutionPlan>>>);
+
+impl Watch {
+    pub fn progress(&self) -> Vec<Step> {
+        self.0.lock().unwrap().as_ref().map(estimates::progress).unwrap_or_default()
+    }
+}
+
+struct Contexts {
+    usual: SessionContext,
     /// The same, for queries whose joins don't fit in memory.
     spilling: SessionContext,
-    /// How long EXPLAIN lets each database count.
-    counting: std::time::Duration,
+}
+
+pub struct Engine {
+    /// Where a source does what it can by itself.
+    at_source: Contexts,
+    /// Where Trevo does the joins and the aggregations.
+    apart: Contexts,
+    run_at_source: AtomicBool,
+    /// What the configuration says of the two options that SET changes.
+    initial: (bool, u64),
+    /// How many seconds EXPLAIN lets each database count.
+    counting: AtomicU64,
     pub members: Arc<Members>,
     connector: Arc<dyn Connect>,
     settings: Mutex<BTreeMap<String, SourceSettings>>,
@@ -114,7 +149,6 @@ impl Engine {
             .with_default_features();
         let mut state = state;
         state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(syntax::Plus));
-        let state = if config.run_at_source { state.with_optimizer_rule(Arc::new(RunAtSource)) } else { state };
         let ctx = SessionContext::new_with_state(state.build());
         ctx.register_udtf("remote", Arc::new(RemoteFunction(members.clone())));
         external.into_iter().for_each(|f| ctx.register_udf(f.into()));
@@ -127,10 +161,16 @@ impl Engine {
         options.execution.target_partitions = 2;
         options.execution.sort_spill_reservation_bytes =
             options.execution.sort_spill_reservation_bytes.min(config.memory_limit_mb * 1024 * 1024 / 32);
+        let at_source = |state: SessionState| {
+            let builder = SessionStateBuilder::new_from_existing(state).with_optimizer_rule(Arc::new(RunAtSource));
+            SessionContext::new_with_state(builder.build())
+        };
         Ok(Self {
-            spilling: SessionContext::new_with_state(other),
-            counting: config.explain,
-            ctx,
+            at_source: Contexts { usual: at_source(ctx.state()), spilling: at_source(other.clone()) },
+            apart: Contexts { usual: ctx, spilling: SessionContext::new_with_state(other) },
+            initial: (config.run_at_source, config.explain.as_secs()),
+            run_at_source: config.run_at_source.into(),
+            counting: config.explain.as_secs().into(),
             members,
             connector,
             settings: Mutex::new(config.sources.clone()),
@@ -172,6 +212,26 @@ impl Engine {
         failure.map_or(Ok(()), Err)
     }
 
+    /// As the session was when it opened, for the next user of a pool.
+    pub fn reset(&self) {
+        self.members.drop_all_kept();
+        self.run_at_source.store(self.initial.0, Ordering::Relaxed);
+        self.counting.store(self.initial.1, Ordering::Relaxed);
+        self.set_default(Some(String::new()), Some(String::new()));
+        self.forget();
+    }
+
+    /// A table that only this session has, by its name alone.
+    pub fn put_table(&self, name: &str, table: KeptTable) {
+        self.members.keep(name, table);
+        self.forget();
+    }
+
+    pub fn remove_table(&self, name: &str) -> bool {
+        self.forget();
+        self.members.drop_kept(name)
+    }
+
     fn forget(&self) {
         if let Some(cache) = &self.cache {
             cache.clear();
@@ -180,7 +240,7 @@ impl Engine {
 
     /// Where names without a source are looked up from now on.
     pub fn set_default(&self, catalog: Option<String>, schema: Option<String>) {
-        for ctx in [&self.ctx, &self.spilling] {
+        for ctx in [&self.at_source.usual, &self.at_source.spilling, &self.apart.usual, &self.apart.spilling] {
             let state = ctx.state_ref();
             let mut state = state.write();
             let options = &mut state.config_mut().options_mut().catalog;
@@ -193,32 +253,47 @@ impl Engine {
         }
     }
 
-    /// Runs any statement.
-    pub async fn run(&self, sql: &str, params: Vec<ScalarValue>, max_rows: Option<usize>) -> Result<Outcome, String> {
-        self.perform(sql, params, max_rows, true).await
+    fn contexts(&self, options: &Options) -> &Contexts {
+        match options.run_at_source.unwrap_or_else(|| self.run_at_source.load(Ordering::Relaxed)) {
+            true => &self.at_source,
+            false => &self.apart,
+        }
     }
 
-    async fn perform(
-        &self,
-        sql: &str,
-        params: Vec<ScalarValue>,
-        max_rows: Option<usize>,
-        changes: bool,
-    ) -> Result<Outcome, String> {
+    /// Runs any statement.
+    pub async fn run(&self, sql: &str, params: Vec<ScalarValue>, max_rows: Option<usize>) -> Result<Outcome, String> {
+        self.perform(sql, Options { params, max_rows, ..Options::default() }).await
+    }
+
+    /// `SET name = value`, for the options that may change while the session is open.
+    fn set(&self, name: &str, value: &str) -> Result<(), String> {
+        let wrong = || format!("{name} can't be {value}");
+        match name {
+            "run_at_source" => self.run_at_source.store(value.parse().map_err(|_| wrong())?, Ordering::Relaxed),
+            "explain_seconds" => self.counting.store(value.parse().map_err(|_| wrong())?, Ordering::Relaxed),
+            _ => return Err(format!("SET only knows run_at_source and explain_seconds, not {name}")),
+        }
+        Ok(())
+    }
+
+    pub async fn perform(&self, sql: &str, options: Options) -> Result<Outcome, String> {
+        if let Some((name, value)) = setting(sql) {
+            return self.set(&name, &value).map(|()| Outcome::Changed(0));
+        }
         if let Some((name, native)) = execute_on(sql) {
-            if !changes {
+            if options.only_queries {
                 return Err(ONLY_QUERIES.into());
             }
             return self.execute_on(name, native).await.map(Outcome::Changed);
         }
         let mut statement = syntax::statement(sql)?;
         self.rewrite(&mut statement)?;
-        self.run_statement(sql, statement, params, max_rows, changes).await.map_err(message)
+        self.run_statement(sql, statement, options).await.map_err(message)
     }
 
     /// Turns what only Trevo understands into SQL that can be planned.
     fn rewrite(&self, statement: &mut Statement) -> Result<(), String> {
-        let state = self.ctx.state();
+        let state = self.apart.usual.state();
         let (catalog, schema) = {
             let c = &state.config_options().catalog;
             (c.default_catalog.clone(), c.default_schema.clone())
@@ -240,22 +315,17 @@ impl Engine {
         native.check(statement)
     }
 
-    async fn run_statement(
-        &self,
-        sql: &str,
-        mut statement: Statement,
-        params: Vec<ScalarValue>,
-        max_rows: Option<usize>,
-        changes: bool,
-    ) -> Result<Outcome, DataFusionError> {
+    async fn run_statement(&self, sql: &str, mut statement: Statement, how: Options) -> Result<Outcome, DataFusionError> {
+        let contexts = self.contexts(&how);
+        let Options { params, max_rows, only_queries, watch, .. } = how;
         let options =
             SQLOptions::new().with_allow_ddl(false).with_allow_dml(true).with_allow_copy(false).with_allow_statements(false);
         let named = writes::named_columns(&statement)?;
         writes::prepare(&mut statement);
-        let mut plan = self.ctx.state().statement_to_plan(statement).await?;
+        let mut plan = contexts.usual.state().statement_to_plan(statement).await?;
         options.verify_plan(&plan)?;
         let key = self.cache.as_ref().map(|_| {
-            let state = self.ctx.state();
+            let state = contexts.usual.state();
             let c = &state.config_options().catalog;
             format!("{:?}", (&c.default_catalog, &c.default_schema, max_rows, &params, sql))
         });
@@ -263,10 +333,10 @@ impl Engine {
             plan = plan.with_param_values(params)?;
         }
         if let LogicalPlan::Dml(dml) = &plan {
-            if !changes {
+            if only_queries {
                 return Err(DataFusionError::Plan(ONLY_QUERIES.into()));
             }
-            let changed = writes::write(&self.ctx, dml, named).await;
+            let changed = writes::write(&contexts.usual, dml, named).await;
             self.forget();
             return Ok(Outcome::Changed(changed?));
         }
@@ -277,11 +347,11 @@ impl Engine {
         }
         // What depends on the moment is never the same result.
         if let LogicalPlan::Explain(e) = &plan {
-            return self.explain(plan.clone(), e.plan.clone()).await.map(Outcome::Rows);
+            return self.explain(contexts, plan.clone(), e.plan.clone()).await.map(Outcome::Rows);
         }
         let steady = !explain && !plan_is_volatile(&plan)?;
         let Some((cache, key)) = self.cache.as_ref().zip(key).filter(|_| steady) else {
-            return self.start(plan).await.map(Outcome::Rows);
+            return self.start(contexts, watch, plan).await.map(Outcome::Rows);
         };
         let generation = match cache.get(&key) {
             Ok(kept) => {
@@ -290,7 +360,7 @@ impl Engine {
             }
             Err(generation) => generation,
         };
-        let mut rows = self.start(plan).await?;
+        let mut rows = self.start(contexts, watch, plan).await?;
         let schema = rows.schema();
         let mut batches = vec![];
         let mut size = 0;
@@ -309,16 +379,22 @@ impl Engine {
     }
 
     /// What DataFusion says, plus the sizes that the databases expect.
-    async fn explain(&self, plan: LogicalPlan, query: Arc<LogicalPlan>) -> Result<SendableRecordBatchStream, DataFusionError> {
-        let rows = self.start(plan).await?;
+    async fn explain(
+        &self,
+        contexts: &Contexts,
+        plan: LogicalPlan,
+        query: Arc<LogicalPlan>,
+    ) -> Result<SendableRecordBatchStream, DataFusionError> {
+        let rows = self.start(contexts, None, plan).await?;
         let schema = rows.schema();
         let sizes = async {
-            let state = self.ctx.state();
+            let state = contexts.usual.state();
             if matches!(*query, LogicalPlan::Dml(_)) || schema.fields().len() != 2 {
                 return None;
             }
             // Without them the explanation is still worth something.
-            let text = estimates::describe(&state.create_physical_plan(&query).await.ok()?, self.counting).await.ok()?;
+            let physical = state.create_physical_plan(&query).await.ok()?;
+            let text = estimates::describe(&estimates::estimate(&physical, self.counting()).await.ok()?);
             let column = |text: &str| Arc::new(StringArray::from(vec![text])) as ArrayRef;
             RecordBatch::try_new(schema.clone(), vec![column("estimate"), column(&text)]).ok()
         };
@@ -328,22 +404,57 @@ impl Engine {
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(all)]))))
     }
 
+    fn counting(&self) -> Duration {
+        Duration::from_secs(self.counting.load(Ordering::Relaxed))
+    }
+
+    /// The steps of a query, with what EXPLAIN expects of each, without running it.
+    pub async fn plan(&self, sql: &str, options: Options) -> Result<Vec<Step>, String> {
+        let mut statement = syntax::statement(sql)?;
+        self.rewrite(&mut statement)?;
+        let state = self.contexts(&options).usual.state();
+        let mut plan = state.statement_to_plan(statement).await.map_err(message)?;
+        let only = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
+        only.verify_plan(&plan).map_err(message)?;
+        if !options.params.is_empty() {
+            plan = plan.with_param_values(options.params).map_err(message)?;
+        }
+        let physical = state.create_physical_plan(&plan).await.map_err(message)?;
+        estimates::estimate(&physical, self.counting()).await.map_err(message)
+    }
+
     /// Starts a query. If the memory runs out before the first row, starts again
     /// in the way that uses the disk.
-    async fn start(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream, DataFusionError> {
+    async fn start(
+        &self,
+        contexts: &Contexts,
+        watch: Option<Arc<Watch>>,
+        plan: LogicalPlan,
+    ) -> Result<SendableRecordBatchStream, DataFusionError> {
+        async fn run(
+            ctx: &SessionContext,
+            watch: Option<&Watch>,
+            plan: LogicalPlan,
+        ) -> Result<SendableRecordBatchStream, DataFusionError> {
+            let physical = ctx.execute_logical_plan(plan).await?.create_physical_plan().await?;
+            if let Some(watch) = watch {
+                *watch.0.lock().unwrap() = Some(physical.clone());
+            }
+            execute_stream(physical, ctx.task_ctx())
+        }
         let joins = plan.exists(|p| Ok(matches!(p, LogicalPlan::Join(_))))?;
-        let rows = self.ctx.execute_logical_plan(plan.clone()).await?.execute_stream().await?;
+        let rows = run(&contexts.usual, watch.as_deref(), plan.clone()).await?;
         if !joins {
             return Ok(rows);
         }
-        let (schema, spilling) = (rows.schema(), self.spilling.clone());
+        let (schema, spilling) = (rows.schema(), contexts.spilling.clone());
         let attempt = async move {
             let mut rows = rows;
             let first = rows.next().await;
             let rows: SendableRecordBatchStream = match first {
                 Some(Err(e)) if matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) => {
                     drop(rows);
-                    spilling.execute_logical_plan(plan).await?.execute_stream().await?
+                    run(&spilling, watch.as_deref(), plan).await?
                 }
                 first => {
                     let schema = rows.schema();
@@ -363,7 +474,7 @@ impl Engine {
         params: Vec<ScalarValue>,
         max_rows: Option<usize>,
     ) -> Result<SendableRecordBatchStream, String> {
-        match self.perform(sql, params, max_rows, false).await? {
+        match self.perform(sql, Options { params, max_rows, only_queries: true, ..Options::default() }).await? {
             Outcome::Rows(rows) => Ok(rows),
             Outcome::Changed(_) => Err(ONLY_QUERIES.into()),
         }
@@ -409,6 +520,14 @@ pub enum Outcome {
     Rows(SendableRecordBatchStream),
     /// How many rows were inserted, updated or deleted.
     Changed(u64),
+}
+
+/// `SET name = value` or `SET name TO value`.
+fn setting(sql: &str) -> Option<(String, String)> {
+    let text = sql.trim().trim_end_matches(';').trim().to_lowercase();
+    let rest = text.strip_prefix("set")?.strip_prefix(char::is_whitespace)?;
+    let (name, value) = rest.split_once('=').or_else(|| rest.split_once(" to "))?;
+    Some((name.trim().to_string(), value.trim().trim_matches('\'').to_string()))
 }
 
 /// `EXECUTE ON source <SQL of that database>`

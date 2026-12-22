@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
+use serde::{Deserialize, Serialize};
+
 use super::dialect::Dialect;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColType {
     Bool,
     Int16,
@@ -97,6 +99,25 @@ impl ColType {
         })
     }
 
+    pub fn from_code(code: u8, precision: u8, scale: i8) -> Option<ColType> {
+        Some(match code {
+            1 => ColType::Bool,
+            2 => ColType::Int16,
+            3 => ColType::Int32,
+            4 => ColType::Int64,
+            5 => ColType::Float32,
+            6 => ColType::Float64,
+            7 if (1..=76).contains(&precision) && scale >= 0 && scale as u8 <= precision => ColType::Decimal(precision, scale),
+            8 => ColType::Date,
+            9 => ColType::Time,
+            10 => ColType::Timestamp,
+            11 => ColType::TimestampTz,
+            12 => ColType::Text,
+            13 => ColType::Binary,
+            _ => return None,
+        })
+    }
+
     /// The number that stands for the type in the conversations with Java.
     pub fn code(self) -> u8 {
         match self {
@@ -129,7 +150,7 @@ pub fn at(template: &str, column: &str) -> String {
 ///
 /// Trevo usually filters again, so the database may return too many rows but
 /// never too few. A column where that can't be promised gets `Filter::No`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Filter {
     No,
     /// Compare this SQL expression.
@@ -141,7 +162,7 @@ pub enum Filter {
 /// A form of the column where `=` means what it means for Trevo: the same value,
 /// without collations, padding or special dates. Joins and groups can run in the
 /// database only through it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Key {
     pub expr: String,
     /// From that form back to an ordinary value.
@@ -160,7 +181,7 @@ impl Key {
 
 /// Everything that depends on the type a column has in its database. The texts
 /// are SQL templates, so that they also work for a column of a subquery.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mapping {
     pub ty: ColType,
     /// What to SELECT so that the value arrives in the form `BatchBuilder` expects.
@@ -187,7 +208,7 @@ impl Mapping {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     /// The name in the database, when it is not `name`: Oracle, for example,
@@ -212,7 +233,7 @@ impl Column {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Table {
     pub schema: String,
     pub name: String,

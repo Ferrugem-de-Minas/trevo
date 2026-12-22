@@ -48,6 +48,7 @@ final class Query {
     private int fetchSize;
     private int timeout;
     private long deadline;
+    private Boolean runAtSource;
 
     Query(Session session, String sql, boolean scroll) {
         this.session = session;
@@ -60,7 +61,7 @@ final class Query {
             prepared = number(sql, count);
             parameters = count[0];
         }
-        proxy = sql == null ? Shim.of(Statement.class, this) : Shim.of(PreparedStatement.class, this);
+        proxy = sql == null ? Shim.of(TrevoStatement.class, this) : Shim.of(TrevoPreparedStatement.class, this);
     }
 
     Statement proxy() {
@@ -126,8 +127,7 @@ final class Query {
                 Wire.put(out, sql);
                 out.writeInt(maxRows);
                 out.writeBoolean(onlyQueries || session.onlyQueries());
-                out.writeInt(bound.size());
-                for (Object value : bound) writeParameter(out, value);
+                writeOptions(out, runAtSource, bound);
             }));
             if (in.readUnsignedByte() == 1) {
                 updated = in.readLong();
@@ -143,6 +143,24 @@ final class Query {
             finish();
             throw e;
         }
+    }
+
+    static void writeOptions(java.io.DataOutputStream out, Boolean runAtSource, List<Object> bound) throws IOException {
+        out.writeByte(runAtSource == null ? 2 : runAtSource ? 1 : 0);
+        out.writeInt(bound.size());
+        for (Object value : bound) writeParameter(out, value);
+    }
+
+    // TrevoStatement
+
+    public void setRunAtSource(Boolean value) throws SQLException {
+        check();
+        runAtSource = value;
+    }
+
+    public List<Step> progress() throws SQLException {
+        int id = cursor;
+        return id == 0 ? List.of() : Session.steps(session.wire.call(Wire.PROGRESS, out -> out.writeInt(id)));
     }
 
     private DataInputStream await(java.util.concurrent.CompletableFuture<DataInputStream> call) throws SQLException {
@@ -211,11 +229,11 @@ final class Query {
         }
     }
 
-    private static long micros(Instant i) {
+    static long micros(Instant i) {
         return Math.addExact(Math.multiplyExact(i.getEpochSecond(), 1_000_000L), i.getNano() / 1000);
     }
 
-    private static Object normalize(Object v) throws SQLException {
+    static Object normalize(Object v) throws SQLException {
         if (v == null || v instanceof Boolean || v instanceof Long || v instanceof Double || v instanceof BigDecimal
                 || v instanceof LocalDate || v instanceof LocalTime || v instanceof LocalDateTime || v instanceof Instant
                 || v instanceof byte[] || v instanceof String) return v;

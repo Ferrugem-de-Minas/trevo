@@ -11,15 +11,20 @@ import java.util.Properties;
 import java.util.logging.Logger;
 
 /**
- * jdbc:trevo:/path/to/trevo.toml, or just jdbc:trevo: with one property source.NAME per database.
+ * jdbc:trevo:/path/to/trevo.toml, jdbc:trevo:https://address/of/trevo.toml, or just jdbc:trevo: with one
+ * property source.NAME per database. jdbc:trevo:empty starts with none, for programs that add them later.
  */
 public final class TrevoDriver implements Driver {
     static final String PREFIX = "jdbc:trevo:";
+    /** What comes after it when there is no database yet. */
+    static final String EMPTY = "empty";
     /** The properties besides source.* and function.*, which only count when there is no file. */
     static final Map<String, String> OPTIONS = new java.util.TreeMap<>(Map.of(
             "memory_limit_mb", "Memory for joins, sorts and aggregations (default: 1024)",
             "run_at_source", "false makes Trevo do every join and aggregation itself (default: true)",
             "cache_seconds", "For how long a repeated query may get the same result without asking the databases (default: 0)",
+            "explain_seconds", "How long EXPLAIN lets each database count (default: 5)",
+            "tables_file", "Where to save the description of the tables, to connect faster the next time",
             "engine", "Path of a trevo program to use instead of the one inside the JAR"));
     static final int MAJOR, MINOR;
     static final String VERSION;

@@ -23,9 +23,11 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::streaming::StreamingTableExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 use super::catalog::RemoteExec;
+use super::kept;
 use super::readings::{self, seen, Readings, Values};
 
 type Plan = Arc<dyn ExecutionPlan>;
@@ -40,17 +42,59 @@ const BATCH: f64 = 8192.0;
 /// A join with more keys than this doesn't send them. The same number is in `engine`.
 pub const MAX_KEYS: usize = 5000;
 
-/// One line per step. What a database does inside is not counted.
-pub async fn describe(plan: &Plan, limit: Duration) -> Result<String> {
+/// One operation of a plan. The ones it takes rows from come after it, one level deeper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub depth: usize,
+    pub name: String,
+    /// How many rows come out, or have come out so far.
+    pub rows: Option<u64>,
+    /// How many rows Trevo handles until there.
+    pub cost: Option<u64>,
+    note: String,
+}
+
+fn name(plan: &Plan) -> String {
+    match plan.downcast_ref::<RemoteExec>() {
+        Some(r) => format!("reading {}", r.origin),
+        None => plan.name().trim_end_matches("Exec").to_string(),
+    }
+}
+
+/// What each step of a query that is running has given.
+pub fn progress(plan: &Plan) -> Vec<Step> {
+    fn walk(plan: &Plan, depth: usize, steps: &mut Vec<Step>) {
+        let rows = plan.metrics().and_then(|m| m.output_rows()).map(|n| n as u64);
+        steps.push(Step { depth, name: name(plan), rows, cost: None, note: String::new() });
+        plan.children().into_iter().for_each(|child| walk(child, depth + 1, steps));
+    }
+    let mut steps = vec![];
+    walk(plan, 0, &mut steps);
+    steps
+}
+
+/// One line per step.
+pub fn describe(steps: &[Step]) -> String {
+    let show = |n: Option<u64>| n.map_or("?".into(), grouped);
+    let mut text = String::from("rows: how many come out; cost: how many Trevo handles until there; ?: unknown");
+    for s in steps {
+        let indent = "  ".repeat(s.depth);
+        text.push_str(&format!("\n{indent}{}: rows={}, cost={}{}", s.name, show(s.rows), show(s.cost), s.note));
+    }
+    text
+}
+
+/// The estimate of each step. What a database does inside is not counted.
+pub async fn estimate(plan: &Plan, limit: Duration) -> Result<Vec<Step>> {
     let mut found = vec![];
     plan.apply(|node| {
         found.extend(node.downcast_ref::<RemoteExec>().cloned());
         Ok(TreeNodeRecursion::Continue)
     })?;
     let readings = readings::ask(&found, &needed(plan)?, limit).await;
-    let mut text = String::from("rows: how many come out; cost: how many Trevo handles until there; ?: unknown\n");
-    walk(plan, &readings, &mut vec![], 0, &mut text);
-    Ok(text.trim_end().to_string())
+    let mut steps = vec![];
+    walk(plan, &readings, &mut vec![], 0, &mut steps);
+    Ok(steps)
 }
 
 /// The names of the columns in joins, groups and conditions.
@@ -223,19 +267,20 @@ fn unplaced(e: &Expr) -> String {
 }
 
 /// `keys` are the ones that the joins above will send: column and how many.
-fn walk(plan: &Plan, readings: &Readings, keys: &mut Vec<(String, f64)>, depth: usize, text: &mut String) -> Size {
-    let mut name = plan.name().trim_end_matches("Exec").to_string();
-    let mut below = String::new();
-    let mut note = String::new();
+fn walk(plan: &Plan, readings: &Readings, keys: &mut Vec<(String, f64)>, depth: usize, steps: &mut Vec<Step>) -> Size {
+    let here = steps.len();
+    steps.push(Step { depth, name: name(plan), rows: None, cost: None, note: String::new() });
     let mut inputs: Vec<Size> = vec![];
     let size = if let Some(r) = plan.downcast_ref::<RemoteExec>() {
-        name = format!("reading {}", r.origin);
         let reading = readings.get(&readings::key(r)).cloned().unwrap_or_default();
-        note = format!(" ({})", reading.origin);
+        steps[here].note = format!(" ({})", reading.origin);
         let applied = r.filters.iter().filter(|f| r.sends(f)).flat_map(|f| split_conjunction(f)).map(unplaced).collect();
         let size = Size { applied, ..Size::new(reading.rows, reading.columns) };
         let size = narrowed(r, size, keys);
         Size { cost: size.rows, ..size }
+    } else if let Some(given) = given(plan) {
+        let rows = Some(given as f64);
+        Size { cost: rows, ..Size::new(rows, vec![Values::default(); plan.schema().fields().len()]) }
     } else {
         for child in plan.children() {
             // A hash join reads the left side first, and asks the right one only for the keys it found.
@@ -245,7 +290,7 @@ fn walk(plan: &Plan, readings: &Readings, keys: &mut Vec<(String, f64)>, depth: 
             };
             let count = found.as_ref().map_or(0, Vec::len);
             keys.extend(found.into_iter().flatten());
-            inputs.push(walk(child, readings, keys, depth + 1, &mut below));
+            inputs.push(walk(child, readings, keys, depth + 1, steps));
             keys.truncate(keys.len() - count);
         }
         let mut size = step(plan, &inputs);
@@ -259,10 +304,15 @@ fn walk(plan: &Plan, readings: &Readings, keys: &mut Vec<(String, f64)>, depth: 
         let cost = inputs.iter().try_fold(0.0, |all, i| Some(all + i.cost? + i.rows?));
         Size { cost: if inputs.is_empty() { size.rows } else { cost }, ..size }
     };
-    let show = |n: Option<f64>| n.map_or("?".into(), |n| grouped(n.round() as u64));
-    text.push_str(&format!("{}{name}: rows={}, cost={}{note}\n", "  ".repeat(depth), show(size.rows), show(size.cost)));
-    text.push_str(&below);
+    let whole = |n: Option<f64>| n.map(|n| n.round() as u64);
+    (steps[here].rows, steps[here].cost) = (whole(size.rows), whole(size.cost));
     size
+}
+
+/// How many rows a table of the program has.
+fn given(plan: &Plan) -> Option<u64> {
+    let reading = plan.downcast_ref::<StreamingTableExec>()?.partitions().first()?;
+    reading.schema().metadata().get(kept::ROWS)?.parse().ok()
 }
 
 /// The keys that a join sends to its right side.

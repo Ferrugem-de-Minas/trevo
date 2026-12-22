@@ -25,6 +25,7 @@ bson = { version = "3", default-features = false, features = ["serde", "serde_js
 ring = "0.17"
 rpassword = "7"
 base64 = "0.23"
+tempfile = "3"
 
 # The disk of a laptop is not infinite: DataFusion with debug info takes many GB.
 [profile.dev]

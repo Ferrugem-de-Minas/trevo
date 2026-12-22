@@ -9,6 +9,7 @@ pub mod external;
 mod federation;
 mod filters;
 mod functions;
+pub mod kept;
 mod memory;
 mod names;
 pub mod native;

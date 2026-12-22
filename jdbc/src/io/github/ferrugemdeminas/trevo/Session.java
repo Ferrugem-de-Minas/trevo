@@ -49,7 +49,9 @@ final class Session {
             if (source || key.startsWith("function.") || TrevoDriver.OPTIONS.containsKey(key)) pairs.put(key, info.getProperty(key));
         }
         pairs.remove("engine");
-        if (path.isEmpty() != sources) {
+        // Only the tables that the program gives, and the sources it adds later.
+        boolean empty = path.equals(TrevoDriver.EMPTY) && !sources;
+        if (!empty && path.isEmpty() != sources) {
             throw new SQLNonTransientConnectionException(
                     path.isEmpty()
                             ? "No database configured: use jdbc:trevo:/path/to/trevo.toml or properties such as source.sales = postgres://..."
@@ -60,8 +62,8 @@ final class Session {
         wire = new Wire(engine.isEmpty() ? null : engine);
         try {
             DataInputStream in = wire.call(Wire.OPEN, out -> {
-                out.writeByte(path.isEmpty() ? 1 : 0);
-                if (path.isEmpty()) Wire.put(out, pairs);
+                out.writeByte(empty || path.isEmpty() ? 1 : 0);
+                if (empty || path.isEmpty()) Wire.put(out, pairs);
                 else Wire.put(out, path);
             });
             for (int n = in.readInt(); n > 0; n--) {
@@ -255,6 +257,63 @@ final class Session {
         }
     }
 
+    public long putTable(String name, ResultSet rows) throws SQLException {
+        check();
+        long count = new Given(rows).send(wire, name);
+        forgetMetadata();
+        return count;
+    }
+
+    public boolean removeTable(String name) throws SQLException {
+        check();
+        try {
+            return wire.call(Wire.REMOVE_TABLE, out -> Wire.put(out, name)).readBoolean();
+        } catch (IOException e) {
+            throw Wire.broken(e);
+        } finally {
+            forgetMetadata();
+        }
+    }
+
+    public Relation table(String name) throws SQLException {
+        check();
+        return Relation.table(connection, name);
+    }
+
+    public Relation query(String sql, Object... values) throws SQLException {
+        check();
+        return Relation.query(connection, sql, values);
+    }
+
+    public List<Step> plan(String sql, Object... values) throws SQLException {
+        return plan(sql, null, values);
+    }
+
+    public List<Step> plan(String sql, Boolean runAtSource, Object[] values) throws SQLException {
+        check();
+        int[] count = {0};
+        String numbered = Query.number(sql, count);
+        if (count[0] != values.length) {
+            throw new SQLException("The query has " + count[0] + " parameters, and " + values.length + " values came");
+        }
+        List<Object> bound = new ArrayList<>();
+        for (Object value : values) bound.add(Query.normalize(value));
+        return steps(wire.call(Wire.PLAN, out -> {
+            Wire.put(out, numbered);
+            Query.writeOptions(out, runAtSource, bound);
+        }));
+    }
+
+    static List<Step> steps(DataInputStream in) throws SQLException {
+        try {
+            List<Step> steps = new ArrayList<>();
+            for (int n = in.readInt(); n > 0; n--) steps.add(new Step(in.readInt(), Wire.text(in), in.readLong(), in.readLong()));
+            return steps;
+        } catch (IOException e) {
+            throw Wire.broken(e);
+        }
+    }
+
     private synchronized void forgetMetadata() {
         metadata = null;
     }
@@ -268,10 +327,9 @@ final class Session {
         new ArrayList<>(open).forEach(Query::close);
         setAutoCommit(true);
         readOnly = false;
-        if (!catalog.isEmpty() || !schema.isEmpty()) {
-            change("", "");
-            catalog = schema = "";
-        }
+        wire.call(Wire.RESET, out -> {});
+        catalog = schema = "";
+        forgetMetadata();
     }
 
     public void setTransactionIsolation(int level) throws SQLException {

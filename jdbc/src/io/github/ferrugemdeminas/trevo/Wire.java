@@ -32,7 +32,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class Wire {
     static final int OPEN = 1, METADATA = 2, EXECUTE = 3, FETCH = 4, CLOSE = 5, CANCEL = 6, USE = 7,
-            PUT_SOURCE = 8, REMOVE_SOURCE = 9, REFRESH = 10;
+            PUT_SOURCE = 8, REMOVE_SOURCE = 9, REFRESH = 10, PUT_TABLE = 11, REMOVE_TABLE = 12,
+            PLAN = 13, PROGRESS = 14, RESET = 15;
 
     interface Body {
         void write(DataOutputStream out) throws IOException;

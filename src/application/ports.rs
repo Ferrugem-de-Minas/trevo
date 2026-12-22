@@ -26,6 +26,8 @@ pub struct SourceSettings {
     pub exclude: Vec<String>,
     /// For the databases that Trevo reaches through their own JDBC driver.
     pub jdbc: JdbcSettings,
+    /// Where the description of the tables is saved, to open faster.
+    pub tables_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,6 +135,11 @@ pub trait Source: Send + Sync + std::fmt::Debug {
 
     /// The schema (or database) that `source.table` refers to.
     fn default_schema(&self) -> String;
+
+    /// Connects, when that is needed to know the dialect.
+    async fn prepare(&self) -> Result<(), String> {
+        Ok(())
+    }
 
     async fn tables(&self) -> Result<Vec<Table>, String>;
 

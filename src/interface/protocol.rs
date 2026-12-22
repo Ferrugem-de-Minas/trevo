@@ -16,10 +16,14 @@ use futures::{FutureExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 
-use crate::application::engine::{message, Engine, Outcome};
-use crate::domain::types::{ColType, WIDE_DECIMAL};
-use crate::domain::values::parse_decimal;
-use crate::infrastructure::config::Config;
+use crate::application::catalog::{HOME, KEPT};
+use crate::application::engine::{message, Engine, Options, Outcome, Watch};
+use crate::application::estimates::Step;
+use crate::application::kept::Keeping;
+use crate::domain::json;
+use crate::domain::types::{ColType, Column, WIDE_DECIMAL};
+use crate::domain::values::{parse_decimal, BatchBuilder, Value};
+use crate::infrastructure::config::{self, Config};
 use crate::infrastructure::sources::Connector;
 
 /// Rows per answer.
@@ -38,12 +42,19 @@ mod op {
     pub const PUT_SOURCE: u8 = 8;
     pub const REMOVE_SOURCE: u8 = 9;
     pub const REFRESH: u8 = 10;
+    pub const PUT_TABLE: u8 = 11;
+    pub const REMOVE_TABLE: u8 = 12;
+    pub const PLAN: u8 = 13;
+    pub const PROGRESS: u8 = 14;
+    /// As the session was when it opened.
+    pub const RESET: u8 = 15;
 }
 
 struct Cursor {
     cancel: Notify,
     canceled: std::sync::atomic::AtomicBool,
     stream: tokio::sync::Mutex<Option<Running>>,
+    watch: Arc<Watch>,
 }
 
 struct Running {
@@ -71,6 +82,8 @@ impl Cursor {
 struct Server {
     engine: tokio::sync::RwLock<Option<Arc<Engine>>>,
     cursors: Mutex<HashMap<u32, Arc<Cursor>>>,
+    /// Tables that the program is still sending.
+    arriving: Mutex<HashMap<String, Keeping>>,
 }
 
 /// Serves until the other side closes the input.
@@ -101,7 +114,8 @@ pub async fn serve(input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + 
         // Registered before the next request is read, so that a cancel always finds it.
         if operation == op::EXECUTE {
             if let Ok(cursor) = Reader(request.0).u32() {
-                let fresh = Cursor { cancel: Notify::new(), canceled: false.into(), stream: Default::default() };
+                let fresh =
+                    Cursor { cancel: Notify::new(), canceled: false.into(), stream: Default::default(), watch: Arc::default() };
                 server.cursors.lock().unwrap().insert(cursor, Arc::new(fresh));
             }
         }
@@ -140,8 +154,7 @@ impl Server {
             op::OPEN => {
                 let config = if r.u8()? == 0 {
                     let path = r.str()?;
-                    let text = std::fs::read_to_string(&path).map_err(|e| format!("can't read {path}: {e}"))?;
-                    Config::from_toml(&text)?
+                    Config::from_toml(&config::read(&path).await?)?
                 } else {
                     Config::from_pairs(&r.pairs()?)?
                 };
@@ -152,7 +165,7 @@ impl Server {
                     .iter()
                     .filter_map(|m| Some(format!("{}: {}", m.name, m.tables.as_ref().err()?)))
                     .collect();
-                if failures.len() == engine.members.all().len() {
+                if !failures.is_empty() && failures.len() == engine.members.all().len() {
                     return Err(format!("no source is available. {}", failures.join(". ")));
                 }
                 put_u32(&mut out, failures.len() as u32);
@@ -165,16 +178,16 @@ impl Server {
                 let sql = r.str()?;
                 let max_rows = r.u32()?;
                 let only_queries = r.u8()? != 0;
-                let count = r.u32()?;
-                let params = (0..count).map(|_| r.param()).collect::<Result<Vec<_>, _>>()?;
-                let engine = self.engine().await?;
-                let max_rows = (max_rows > 0).then_some(max_rows as usize);
-                let work = async {
-                    match only_queries {
-                        true => engine.query(&sql, params, max_rows).await.map(Outcome::Rows),
-                        false => engine.run(&sql, params, max_rows).await,
-                    }
+                let run_at_source = r.choice()?;
+                let options = Options {
+                    params: r.params()?,
+                    max_rows: (max_rows > 0).then_some(max_rows as usize),
+                    only_queries,
+                    run_at_source,
+                    watch: Some(cursor.watch.clone()),
                 };
+                let engine = self.engine().await?;
+                let work = engine.perform(&sql, options);
                 match cursor.or_cancel(work).await? {
                     Outcome::Changed(count) => {
                         out.push(1);
@@ -255,6 +268,43 @@ impl Server {
             }
             op::REMOVE_SOURCE => out.push(self.engine().await?.remove_source(&r.str()?) as u8),
             op::REFRESH => self.engine().await?.refresh(&r.str()?).await?,
+            op::RESET => {
+                self.arriving.lock().unwrap().clear();
+                self.engine().await?.reset();
+            }
+            // Its columns, then its rows as many times as needed, then the end.
+            op::PUT_TABLE => {
+                let name = r.str()?;
+                match r.u8()? {
+                    0 => {
+                        let count = r.u32()?;
+                        let columns = (0..count).map(|_| Ok(json::column(r.str()?, String::new(), r.ty()?, "")));
+                        let columns = columns.collect::<Result<Vec<_>, String>>()?;
+                        let table = Keeping::new(columns)?;
+                        self.arriving.lock().unwrap().insert(name, table);
+                    }
+                    1 => {
+                        let mut arriving = self.arriving.lock().unwrap();
+                        let table = arriving.get_mut(&name).ok_or("the table was not started")?;
+                        let rows = r.rows(&table.columns)?;
+                        table.push(&rows)?;
+                    }
+                    2 => {
+                        let arrived = self.arriving.lock().unwrap().remove(&name).ok_or("the table was not started")?;
+                        self.engine().await?.put_table(&name, arrived.finish()?);
+                    }
+                    _ => {
+                        self.arriving.lock().unwrap().remove(&name);
+                    }
+                }
+            }
+            op::REMOVE_TABLE => out.push(self.engine().await?.remove_table(&r.str()?) as u8),
+            op::PLAN => {
+                let sql = r.str()?;
+                let options = Options { run_at_source: r.choice()?, params: r.params()?, ..Options::default() };
+                steps(&self.engine().await?.plan(&sql, options).await?, &mut out);
+            }
+            op::PROGRESS => steps(&self.cursor(r.u32()?)?.watch.progress(), &mut out),
             _ => return Err(format!("unknown operation {operation}")),
         }
         Ok(out)
@@ -269,8 +319,30 @@ impl Server {
     }
 }
 
+fn steps(steps: &[Step], out: &mut Vec<u8>) {
+    put_u32(out, steps.len() as u32);
+    for step in steps {
+        put_u32(out, step.depth as u32);
+        put_str(out, &step.name);
+        for number in [step.rows, step.cost] {
+            out.extend(number.map_or(-1, |n| n as i64).to_be_bytes());
+        }
+    }
+}
+
 fn metadata(engine: &Engine, out: &mut Vec<u8>) {
-    put_u32(out, engine.members.all().len() as u32);
+    let kept = engine.members.all_kept();
+    put_u32(out, engine.members.all().len() as u32 + !kept.is_empty() as u32);
+    if !kept.is_empty() {
+        put_str(out, HOME);
+        put_str(out, "Trevo");
+        put_str(out, KEPT);
+        out.push(false as u8);
+        put_u32(out, kept.len() as u32);
+        for (name, table) in kept {
+            put_table(out, KEPT, &name, false, &table.columns);
+        }
+    }
     for m in engine.members.all() {
         put_str(out, &m.name);
         put_str(out, &m.source.as_ref().map_or(String::new(), |s| s.product()));
@@ -279,18 +351,22 @@ fn metadata(engine: &Engine, out: &mut Vec<u8>) {
         let tables = m.tables.as_deref().unwrap_or_default();
         put_u32(out, tables.len() as u32);
         for t in tables {
-            put_str(out, &t.schema);
-            put_str(out, &t.name);
-            out.push(t.is_view as u8);
-            put_u32(out, t.columns.len() as u32);
-            for c in &t.columns {
-                put_str(out, &c.name);
-                put_str(out, &c.native);
-                put_type(out, c.ty());
-                out.push(c.nullable as u8);
-                put_u32(out, c.pk.unwrap_or(0) as u32);
-            }
+            put_table(out, &t.schema, &t.name, t.is_view, &t.columns);
         }
+    }
+}
+
+fn put_table(out: &mut Vec<u8>, schema: &str, name: &str, is_view: bool, columns: &[Column]) {
+    put_str(out, schema);
+    put_str(out, name);
+    out.push(is_view as u8);
+    put_u32(out, columns.len() as u32);
+    for c in columns {
+        put_str(out, &c.name);
+        put_str(out, &c.native);
+        put_type(out, c.ty());
+        out.push(c.nullable as u8);
+        put_u32(out, c.pk.unwrap_or(0) as u32);
     }
 }
 
@@ -331,6 +407,41 @@ impl Reader<'_> {
     fn pairs(&mut self) -> Result<Vec<(String, String)>, String> {
         let count = self.u32()?;
         (0..count).map(|_| Ok((self.str()?, self.str()?))).collect()
+    }
+    /// 0 for false, 1 for true, 2 for who doesn't care.
+    fn choice(&mut self) -> Result<Option<bool>, String> {
+        Ok(match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        })
+    }
+    fn params(&mut self) -> Result<Vec<ScalarValue>, String> {
+        let count = self.u32()?;
+        (0..count).map(|_| self.param()).collect()
+    }
+    fn ty(&mut self) -> Result<ColType, String> {
+        let (code, p, s) = (self.u8()?, self.u8()?, self.u8()? as i8);
+        ColType::from_code(code, p, s).ok_or_else(|| format!("unknown type {code}"))
+    }
+    /// Rows, each value after a byte that says whether it is there.
+    fn rows(&mut self, columns: &[Column]) -> Result<RecordBatch, String> {
+        let mut batch = BatchBuilder::new(columns);
+        for _ in 0..self.u32()? {
+            let row = columns.iter().map(|c| {
+                if self.u8()? == 0 {
+                    return Ok(Value::Null);
+                }
+                Ok(match c.ty() {
+                    ColType::Float32 | ColType::Float64 => Value::Float(f64::from_bits(self.i64()? as u64)),
+                    ColType::Decimal(..) | ColType::Text => Value::Text(self.str()?),
+                    ColType::Binary => Value::Bytes(self.bytes()?),
+                    _ => Value::Int(self.i64()?),
+                })
+            });
+            batch.push(&row.collect::<Result<Vec<Value>, String>>()?)?;
+        }
+        batch.finish()
     }
     fn param(&mut self) -> Result<ScalarValue, String> {
         Ok(match self.u8()? {

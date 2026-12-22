@@ -5,6 +5,7 @@ mod jdbc;
 mod mongo;
 mod mysql;
 mod postgres;
+mod remembered;
 mod servicenow;
 mod splunk;
 mod sqlite;
@@ -33,7 +34,7 @@ pub struct Connector {
 impl Connect for Connector {
     fn connect(&self, settings: &SourceSettings) -> Result<Arc<dyn Source>, String> {
         let url = settings.url.as_str();
-        Ok(match url.split(':').next().unwrap_or_default() {
+        let source: Arc<dyn Source> = match url.split(':').next().unwrap_or_default() {
             "postgres" | "postgresql" => Arc::new(postgres::Postgres::new(url)?),
             "mysql" | "mariadb" => Arc::new(mysql::Mysql::new(url)?),
             "sqlite" => Arc::new(sqlite::Sqlite::new(url)?),
@@ -48,6 +49,10 @@ impl Connect for Connector {
                     splunk://, servicenow:// or jdbc:"
                     .into(),
             ),
+        };
+        Ok(match &settings.tables_file {
+            Some(path) => Arc::new(remembered::Remembered::new(source, path.clone(), settings)),
+            None => source,
         })
     }
 

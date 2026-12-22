@@ -31,6 +31,9 @@ pub struct Config {
     /// the statistics that it already has.
     #[serde(default = "default_explain")]
     pub explain_seconds: u64,
+    /// Where to save the description of the tables, to open faster the next time.
+    #[serde(default)]
+    pub tables_file: String,
     /// `margin = "($1 - $2) / $1"`
     #[serde(default)]
     pub functions: BTreeMap<String, Function>,
@@ -118,6 +121,7 @@ impl Config {
                     "memory_limit_mb" => config.memory_limit_mb = value.trim().parse().map_err(|_| bad())?,
                     "cache_seconds" => config.cache_seconds = value.trim().parse().map_err(|_| bad())?,
                     "explain_seconds" => config.explain_seconds = value.trim().parse().map_err(|_| bad())?,
+                    "tables_file" => config.tables_file = value.trim().into(),
                     "run_at_source" => config.run_at_source = value.trim().parse().map_err(|_| bad())?,
                     _ => return Err(format!("unknown property {key}")),
                 },
@@ -139,6 +143,7 @@ impl Config {
             run_at_source: true,
             cache_seconds: 0,
             explain_seconds: default_explain(),
+            tables_file: String::new(),
             functions: BTreeMap::new(),
         }
     }
@@ -202,17 +207,39 @@ fn default_memory() -> usize {
     DEFAULT_MEMORY_MB
 }
 
+/// The text of a configuration: a file, or the address of one.
+pub async fn read(location: &str) -> Result<String, String> {
+    const MOST: usize = 1024 * 1024;
+    if !location.starts_with("http://") && !location.starts_with("https://") {
+        return std::fs::read_to_string(home(location)).map_err(|e| format!("can't read {location}: {e}"));
+    }
+    let wrong = |why: String| format!("can't read the configuration at its address: {why}");
+    // Without the URL, which may have a password.
+    let plain = |e: reqwest::Error| wrong(e.without_url().to_string());
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().map_err(plain)?;
+    let mut answer = client.get(location).send().await.and_then(|a| a.error_for_status()).map_err(plain)?;
+    let mut body = vec![];
+    while let Some(piece) = answer.chunk().await.map_err(plain)? {
+        body.extend_from_slice(&piece);
+        if body.len() > MOST {
+            return Err(wrong("it is too large".into()));
+        }
+    }
+    String::from_utf8(body).map_err(|_| wrong("it is not text".into()))
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Settings, String> {
         let config: Config = toml::from_str(text).map_err(|e| format!("invalid configuration: {}", e.message()))?;
+        if config.sources.is_empty() {
+            return Err("no source configured: add at least one name = \"url\" under [sources]".into());
+        }
         config.resolve(|name| std::env::var(name).ok())
     }
 
     /// Expands `${VARIABLE}` and checks the names.
     pub fn resolve(self, env: impl Fn(&str) -> Option<String>) -> Result<Settings, String> {
-        if self.sources.is_empty() {
-            return Err("no source configured: add at least one name = \"url\" under [sources]".into());
-        }
+        let tables_file = (!self.tables_file.is_empty()).then(|| home(&self.tables_file).into());
         let mut sources = BTreeMap::new();
         for (name, entry) in self.sources {
             check_name(&name)?;
@@ -220,7 +247,8 @@ impl Config {
                 Entry::Url(url) => Source { url, ..Default::default() },
                 Entry::Full(source) => source,
             };
-            sources.insert(name.clone(), source.settings(&env).map_err(|e| format!("source {name}: {e}"))?);
+            let settings = source.settings(&env).map_err(|e| format!("source {name}: {e}"))?;
+            sources.insert(name, SourceSettings { tables_file: tables_file.clone(), ..settings });
         }
         let functions = self.functions.into_iter().map(|(name, f)| match f.settings() {
             Ok(settings) => Ok((name.to_lowercase(), settings)),
@@ -304,6 +332,7 @@ impl Source {
             writable: self.writable,
             include: self.include,
             exclude: self.exclude,
+            tables_file: None,
             jdbc: JdbcSettings { driver, class: self.class, properties },
         })
     }

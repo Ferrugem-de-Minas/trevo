@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{self, visit_relations_mut, Ident, ObjectName, VisitMut, VisitorMut};
 
-use super::catalog::{Members, HOME};
+use super::catalog::{Members, HOME, KEPT};
 use super::native::fold;
 
 /// The functions that go in a FROM.
@@ -46,6 +46,13 @@ impl Names<'_> {
             [schema, table] if self.members.get(schema).is_none() && schema != "information_schema" => (Some(schema), table),
             _ => return Ok(()),
         };
+        if schema.is_none() && self.members.kept(table).is_some() {
+            let written = name.0.pop().expect("it has at least one part");
+            let mut full = ObjectName::from(vec![Ident::new(HOME), Ident::new(KEPT)]);
+            full.0.push(written);
+            *name = full;
+            return Ok(());
+        }
         if self.already_works(schema.map(String::as_str), table) {
             return Ok(());
         }

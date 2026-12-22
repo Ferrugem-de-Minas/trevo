@@ -43,7 +43,7 @@ async fn main() -> ExitCode {
 }
 
 async fn query(path: &str, sql: &str) -> Result<(), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    let text = trevo::infrastructure::config::read(path).await?;
     let engine = Engine::open(&Config::from_toml(&text)?, std::sync::Arc::new(sources::Connector::default())).await?;
     for m in engine.members.all() {
         if let Err(e) = &m.tables {

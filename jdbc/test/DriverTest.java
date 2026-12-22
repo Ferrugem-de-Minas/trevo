@@ -3,8 +3,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
 import java.time.*;
+import io.github.ferrugemdeminas.trevo.Relation;
+import io.github.ferrugemdeminas.trevo.Step;
 import io.github.ferrugemdeminas.trevo.TrevoConnection;
 import io.github.ferrugemdeminas.trevo.TrevoDataSource;
+import io.github.ferrugemdeminas.trevo.TrevoStatement;
 import io.github.ferrugemdeminas.trevo.function.AggregateFunction;
 import io.github.ferrugemdeminas.trevo.function.RowFunction;
 import java.util.ArrayList;
@@ -64,7 +67,10 @@ public class DriverTest {
             });
             test("session", () -> session(c));
             test("sources at run time", () -> sources(c));
+            test("relations", () -> relations(c));
+            test("progress", () -> progress(c));
         }
+        test("tables of the program", DriverTest::given);
         test("properties", DriverTest::properties);
         test("functions in Java", DriverTest::functions);
         test("writes", DriverTest::writes);
@@ -337,6 +343,97 @@ public class DriverTest {
         equal(true, t.removeSource("outra"));
         equal(false, t.removeSource("outra"));
         equal("", rows(c.getMetaData().getTables("outra", null, null, null), "TABLE_NAME"));
+    }
+
+    static void relations(Connection c) throws Exception {
+        TrevoConnection t = c.unwrap(TrevoConnection.class);
+        Relation orders = t.table("vendas.pedidos").as("p").where("p.id <= ?", 1000);
+        Relation joined = orders.join(t.table("crm.clientes").as("c"), "c.id = p.cliente_id and c.id < ?", 3);
+        Relation cities = joined.groupBy("c.id").select("c.id", "count(*) as n");
+        String written = "select c.id, count(*) as n from vendas.pedidos p join crm.clientes c on c.id = p.cliente_id"
+                + " where p.id <= 1000 and c.id < 3 group by c.id";
+        for (Boolean there : new Boolean[] {null, true, false}) {
+            equal(rows(c.createStatement().executeQuery(written + " order by 1"), "id", "n"),
+                    rows(cities.orderBy("c.id").runAtSource(there).execute(), "id", "n"));
+        }
+        // Each step leaves the one before it as it was.
+        equal("1000", rows(orders.select("count(*) as n").execute(), "n"));
+        equal("3 4", rows(orders.orderBy("p.id").limit(4).where("p.id > 2").select("p.id").orderBy("p.id").execute(), "id"));
+        equal("5", rows(orders.orderBy("p.id").offset(4).limit(1).select("p.id").execute(), "id"));
+        equal("1 1", rows(orders.where("p.id = ?", 1).unionAll(t.query("select * from vendas.pedidos where id = ?;", 1)).select("id").execute(), "id"));
+        equal("2", rows(t.query("select 1 as a").join(t.query("select 1 as b"), "a = b").leftJoin(t.query("select 2 as d"), "a = d")
+                .where("d is null").select("a + b as n").execute(), "n"));
+        String there = String.valueOf(t.table("vendas.pedidos").groupBy("cliente_id").select("cliente_id", "count(*)").plan());
+        equal(false, there.contains("Aggregate"));
+        List<Step> plan = t.table("vendas.pedidos").groupBy("cliente_id").select("cliente_id", "count(*)").runAtSource(false).plan();
+        equal(true, plan.toString().contains("Aggregate"));
+        Step last = plan.get(plan.size() - 1);
+        equal(true, last.name().startsWith("reading vendas") && last.rows() > 1000 && last.depth() > 0);
+        fails("has 1 parameters, and 0", () -> t.plan("select ?"));
+        fails("nada", () -> t.table("vendas.nada").execute());
+    }
+
+    static void progress(Connection c) throws Exception {
+        try (Statement s = c.createStatement()) {
+            TrevoStatement t = s.unwrap(TrevoStatement.class);
+            equal(0, t.progress().size());
+            t.setRunAtSource(false);
+            ResultSet r = s.executeQuery("select cliente_id, count(*) from vendas.pedidos group by 1");
+            while (r.next()) {}
+            List<Step> steps = t.progress();
+            long read = steps.get(steps.size() - 1).rows();
+            equal(rows(c.createStatement().executeQuery("select count(*) n from vendas.pedidos"), "n"), String.valueOf(read));
+            // The session's own choice, and how to leave it.
+            s.execute("set run_at_source = false");
+            t.setRunAtSource(null);
+            equal(true, plan(s).contains("Aggregate"));
+            s.execute("SET run_at_source TO true;");
+            equal(false, plan(s).contains("Aggregate"));
+            fails("only knows", () -> s.execute("set nada = 1"));
+            fails("can't be", () -> s.execute("set run_at_source = talvez"));
+        }
+    }
+
+    static String plan(Statement s) throws SQLException {
+        return rows(s.executeQuery("explain select cliente_id, count(*) from vendas.pedidos group by 1"), "plan");
+    }
+
+    static void given() throws Exception {
+        String file = "jdbc:trevo:" + Path.of("dev/trevo.toml").toAbsolutePath();
+        try (Connection from = DriverManager.getConnection(file); Connection to = DriverManager.getConnection("jdbc:trevo:empty")) {
+            TrevoConnection t = to.unwrap(TrevoConnection.class);
+            equal("1", rows(to.createStatement().executeQuery("select 1 n"), "n"));
+            String all = "select id, b, i2, livre, i8, f4, f8, n, d, t, ts, tz, txt, bin from TIPOS order by id";
+            Statement s = from.createStatement();
+            equal(3L, t.putTable("tipos", s.executeQuery(all.replace("TIPOS", "vendas.tipos"))));
+            try (ResultSet a = s.executeQuery(all.replace("TIPOS", "vendas.tipos")); ResultSet b = to.createStatement().executeQuery(all.replace("TIPOS", "tipos"))) {
+                while (a.next()) {
+                    equal(true, b.next());
+                    for (int i = 1; i <= a.getMetaData().getColumnCount(); i++) equal(a.getString(i), b.getString(i));
+                }
+                equal(false, b.next());
+            }
+            equal("trevo|public|tipos", rows(to.getMetaData().getTables(null, null, "%", null), "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME"));
+            long many = t.putTable("Muitos", s.executeQuery("select id, cliente_id from vendas.pedidos where id <= 50000"));
+            equal(50000L, many);
+            equal("50000", rows(to.createStatement().executeQuery("select count(*) n from \"Muitos\" m left join tipos t on t.id = m.id"), "n"));
+            equal(true, t.plan("select * from \"Muitos\"").toString().contains("rows=50000"));
+            // The same name again takes the place of the first, and a result that is open goes on.
+            ResultSet open = to.createStatement().executeQuery("select id from \"Muitos\"");
+            open.next();
+            equal(1L, t.putTable("Muitos", s.executeQuery("select 7 as x")));
+            int left = 1;
+            while (open.next()) left++;
+            equal(50000, left);
+            equal("7", rows(to.createStatement().executeQuery("select x from \"Muitos\""), "x"));
+            equal(0L, t.putTable("vazia", s.executeQuery("select id from vendas.vazia")));
+            equal("0", rows(to.createStatement().executeQuery("select count(*) n from vazia"), "n"));
+            equal(true, t.removeTable("Muitos"));
+            equal(false, t.removeTable("Muitos"));
+            fails("Muitos", () -> to.createStatement().executeQuery("select * from \"Muitos\""));
+            t.putSource("m", "sqlite:dev/metas.sqlite");
+            equal("3", rows(to.createStatement().executeQuery("select count(*) n from m.metas"), "n"));
+        }
     }
 
     static void writes() throws Exception {

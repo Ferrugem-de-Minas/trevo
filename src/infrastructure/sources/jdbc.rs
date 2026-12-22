@@ -308,6 +308,10 @@ impl Source for Jdbc {
         self.known.get().map(|k| k.schema.clone()).unwrap_or_default()
     }
 
+    async fn prepare(&self) -> Result<(), String> {
+        self.open().await.map(|_| ())
+    }
+
     async fn tables(&self) -> Result<Vec<Table>, String> {
         let known = self.open().await?;
         let answer = self.call(op::TABLES, |_| {}).await?;
