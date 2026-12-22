@@ -2,7 +2,8 @@
 
 **English** | [Português](README.pt-BR.md)
 
-One SQL query across several databases: PostgreSQL, MySQL/MariaDB, ClickHouse and SQLite.
+One SQL query across several databases: PostgreSQL, MySQL/MariaDB, ClickHouse, SQLite, MongoDB, Splunk, ServiceNow and any
+other that has a JDBC driver, such as Oracle and SQL Server.
 Trevo is a JDBC driver, so it works in DBeaver and in other programs that accept JDBC drivers. The engine is written in Rust.
 
 ```sql
@@ -16,7 +17,7 @@ group by c.name
 
 A *trevo* is a cloverleaf: the place where roads cross.
 
-> **Trevo only reads.** It opens read-only transactions and refuses INSERT, UPDATE, DELETE and DDL.
+> **Trevo only reads until you say otherwise.** A database accepts INSERT, UPDATE and DELETE only with `writable = true`.
 > It is also new: check important numbers against the source before you rely on them.
 
 ## Use it in DBeaver
@@ -42,6 +43,8 @@ A *trevo* is a cloverleaf: the place where roads cross.
    - **Libraries › Add File**: the JAR
 4. Create a connection with this driver and choose your `trevo.toml`.
 
+`trevo init trevo.toml` writes the file for you: it asks about each database, tries to connect and saves the password encrypted.
+
 From Java, `DriverManager.getConnection("jdbc:trevo:/path/to/trevo.toml")` is enough. Without a file, use `jdbc:trevo:`
 with one property per database, such as `source.sales` = `postgres://…`.
 
@@ -62,25 +65,114 @@ Trevo sends to each database what it can and does the rest itself:
   database doesn't change the result.
 - **The keys of a join.** It reads the smaller table first and asks the other database only for the matching keys, up to 5,000.
 
-With the test databases, joining 4 customers in MySQL with 1,000,000 visits in ClickHouse and 300,000 orders in PostgreSQL
-takes 19 ms, against 129 ms without sending the keys. Everything was on the same computer; over a network the
-difference grows with the rows that don't travel. The engine used 22 MB of RAM when it connected and 42 MB in that query.
+- **Whole queries.** When everything is in the same database, it does the joins, the aggregations, the ORDER BY and the
+  LIMIT by itself, as long as that can't change the result.
 
-`explain analyze select …` shows the SQL that each database received.
+`explain analyze select …` shows what each database received. `run_at_source = false`, at the top of `trevo.toml`, takes
+the joins and aggregations off the databases.
 
-**Aggregations are not sent.** `select count(*) from sales.orders` brings one value per row. When a single database can answer, let it:
+To write a query in the SQL of the database itself, use `remote()`. Its result can be joined like any table:
 
 ```sql
 select * from remote('sales', 'select status, count(*) as n from orders group by status')
 ```
 
-`remote()` takes a SELECT in the SQL of that database, and its result can be joined like any table.
+With `cache_seconds = 60` at the top of the file, repeating a query within a minute gives the same result without asking the databases again.
+
+## Changing data
+
+```toml
+[sources]
+goals = { url = "sqlite:/home/ana/goals.sqlite", writable = true }
+```
+
+```sql
+insert into goals.summary (customer, total)
+select c.name, sum(o.total) from crm.customers c join sales.orders o on o.customer_id = c.id group by c.name;
+
+update goals.summary set total = 0 where customer in (select name from crm.customers where vip = 0);
+
+execute on goals create index by_customer on summary (customer);
+```
+
+- **Each statement is a transaction** in the database that it changes: it is saved whole or not at all. There is no
+  transaction across databases or across statements, so `rollback()` after a change is an error and undoes nothing.
+- When the condition needs data from another database, Trevo changes the rows by primary key. If one of them
+  changed in the meantime, the statement fails and nothing is saved.
+- `execute on source …` sends the statement as it is, in the SQL of that database.
+- ClickHouse has no transactions: an INSERT that fails halfway leaves what was already sent. UPDATE and DELETE need a
+  condition that ClickHouse can check by itself.
+- MongoDB, Splunk and ServiceNow are only read.
+
+## Other sources
+
+```toml
+[sources.legacy]
+url = "jdbc:oracle:thin:@db.example.com:1521/ERP"
+driver = "/home/ana/drivers/ojdbc11.jar"
+user = "ana"
+password = "enc:…"
+include = ["ERP.*"]
+
+[sources]
+shop    = "mongodb://ana:${SHOP_PASSWORD}@mongo.example.com/shop?authSource=admin"
+logs    = "splunk://ana:${LOGS_PASSWORD}@splunk.example.com:8089/?earliest=-7d"
+tickets = "servicenow://ana:${TICKETS_PASSWORD}@acme.service-now.com/?tables=incident,problem"
+```
+
+- **JDBC**: the driver runs in a Java process of its own. The tests cover Oracle, SQL Server, H2, HSQLDB and Derby. Other
+  databases receive only the simplest SQL, and Trevo does the rest.
+- **MongoDB**: the columns come from the first 200 documents. `address.city` becomes `address_city`, and an array of
+  documents becomes a table: `orders_items`, with `parent_id` and `position`. A later document with another type in the
+  field is an error, not a wrong value. `remote()` takes `{"aggregate": "orders", "pipeline": […]}`.
+- **Splunk**: each index is a table, with the fields of its latest events. Conditions on `_time` become the interval of
+  the search. `remote()` takes a search in SPL. `verify=false` accepts a certificate that the server made itself.
+- **ServiceNow**: without `tables=`, only the most common ones appear. `remote()` takes `incident?active=true^priority=1`.
+- Splunk and ServiceNow were tested against servers that imitate them, not against real ones. If something doesn't work,
+  [open an issue](https://github.com/Ferrugem-de-Minas/trevo/issues).
+
+## Configuration
+
+| Option of a source | What it does |
+| --- | --- |
+| `url` | the address; `name = "url"` alone is the short form |
+| `user`, `password` | when they are not in the URL |
+| `writable` | `true` allows changes |
+| `include`, `exclude` | which tables appear, such as `["public.*", "tmp_*"]` |
+| `driver`, `class`, `properties` | the JAR, the class and the properties of a JDBC driver |
+
+A password can be encrypted with `trevo encrypt`, which prints a text that starts with `enc:`. The key is in
+`~/.config/trevo/key` (`%APPDATA%\trevo\key` on Windows), or comes from a phrase in `TREVO_KEY`, which is how the same file
+works on another computer. This protects a file that leaks, not a computer that was broken into.
+
+Functions of other databases also work, such as `year`, `dateadd`, `iif`, `ifnull`, `len`, `charindex` and `group_concat`. To find the same
+person with two spellings, there are `match_text(a, b)`, `match_number(a, b, tolerance)`, `match_date(a, b, seconds)` and `similarity(a, b)`. You
+can write your own in SQL:
+
+```toml
+[functions]
+margin = "($1 - $2) / $1"
+```
+
+## From Java
+
+```java
+var source = new TrevoDataSource();      // also a ConnectionPoolDataSource
+source.setFile("/path/to/trevo.toml");
+try (var connection = source.getConnection()) {
+    var trevo = connection.unwrap(TrevoConnection.class);
+    trevo.putSource("extra", "sqlite:/tmp/extra.sqlite");   // only in this connection
+    trevo.refresh("sales");                                 // reads the tables again
+}
+```
+
+Without a file, the options are properties: `source.sales` = `postgres://…`, `source.sales.writable` = `true`, `cache_seconds` = `60`.
 
 ## Good to know
 
 - Each table is read in its own transaction, so a query across databases doesn't see all of them at the same instant.
-- Tables and columns are read when the connection opens. Reconnect to see new ones.
-- A join keeps its smaller side in memory. Above 1 GB the query fails instead of using up the computer; change it with
+- Tables and columns are read when the connection opens. Reconnect, or call `refresh`, to see new ones.
+- Trevo uses up to 1 GB of memory. A join that needs more goes to the disk, which is slower; change the limit with
   `memory_limit_mb = 4096` at the top of `trevo.toml`.
 - Types without an equivalent (JSON, arrays, enums, intervals…) arrive as text.
 - `numeric` without a declared precision is rounded to 20 decimal places. ClickHouse's `DateTime64` keeps microseconds.
@@ -97,7 +189,8 @@ select * from remote('sales', 'select status, count(*) as n from orders group by
 ## Without Java
 
 ```sh
-cargo run --release -- query trevo.toml "select * from sales.orders limit 5"
+cargo install --git https://github.com/Ferrugem-de-Minas/trevo
+trevo query trevo.toml "select * from sales.orders limit 5"
 ```
 
 ## Development
@@ -111,11 +204,15 @@ jdbc/test.sh                         # builds the JAR and tests it through JDBC
 
 | Where | What |
 | --- | --- |
-| `src/sources/` | one connector per database: lists tables, converts types, streams rows |
-| `src/pushdown.rs` | which filters go to the database, and how they are written |
-| `src/table.rs` | remote tables inside DataFusion, and `remote()` |
-| `src/protocol.rs`, `jdbc/src/…/Wire.java` | the two sides of the conversation between the engine and the driver |
+| `src/domain/` | types, values and SQL dialects; knows nothing about networks or DataFusion's plans |
+| `src/application/` | the engine: what goes to each database, writes, functions, cache |
+| `src/infrastructure/` | the configuration, the encrypted passwords and one connector per kind of source |
+| `src/interface/protocol.rs`, `jdbc/src/…/Wire.java` | the two sides of the conversation between the engine and the driver |
 | `jdbc/src/` | the JDBC driver, with no dependencies |
+| `jdbc/src/…/bridge/` | the Java process that runs the JDBC drivers of other databases |
+
+`tests/jdbc.rs` needs the drivers that `dev/drivers.sh` downloads, and `tests/servers.rs` needs `dev/servers.yml`. The
+[CI](.github/workflows/ci.yml) shows the variables of each.
 
 The rule that matters most: **sending a filter may bring extra rows, never fewer.** A test compares, for each column, value and
 operator, the result with and without sending the filter.

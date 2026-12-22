@@ -352,10 +352,7 @@ fn top_rows(sort: &Sort) -> Option<Query> {
     let (top, end) = q.limit(fetch);
     let rows = Some(input.rows.unwrap_or(u64::MAX).min(fetch as u64));
     let mut select: Vec<_> = (0..input.columns.len()).map(|i| (input.sql(i), input.columns[i].clone())).collect();
-    if let Some(first) = select.first_mut() {
-        first.0 = format!("{top}{}", first.0);
-    } else {
-        return None;
-    }
+    let first = select.first_mut()?;
+    first.0 = format!("{top}{}", first.0);
     Some(input.wrap(select, &format!(" ORDER BY {}{end} /* top */", keys.join(", ")), rows))
 }

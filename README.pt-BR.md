@@ -2,7 +2,8 @@
 
 [English](README.md) | **Português**
 
-Uma consulta SQL em vários bancos ao mesmo tempo: PostgreSQL, MySQL/MariaDB, ClickHouse e SQLite.
+Uma consulta SQL em vários bancos ao mesmo tempo: PostgreSQL, MySQL/MariaDB, ClickHouse, SQLite, MongoDB, Splunk, ServiceNow e
+qualquer outro que tenha um driver JDBC, como Oracle e SQL Server.
 O Trevo é um driver JDBC, então funciona no DBeaver e em outros programas que aceitam drivers JDBC. O motor é escrito em Rust.
 
 ```sql
@@ -16,7 +17,7 @@ group by c.nome
 
 O nome vem do trevo rodoviário: o lugar onde as estradas se cruzam.
 
-> **O Trevo só lê.** Ele abre transações somente leitura e recusa INSERT, UPDATE, DELETE e DDL.
+> **O Trevo só lê até você dizer o contrário.** Um banco só aceita INSERT, UPDATE e DELETE com `writable = true`.
 > Também é novo: confira números importantes na origem antes de confiar neles.
 
 ## Usar no DBeaver
@@ -42,6 +43,8 @@ O nome vem do trevo rodoviário: o lugar onde as estradas se cruzam.
    - **Bibliotecas › Adicionar arquivo**: o JAR
 4. Crie uma conexão com esse driver e escolha o seu `trevo.toml`.
 
+O `trevo init trevo.toml` escreve o arquivo para você: pergunta sobre cada banco, tenta conectar e guarda a senha criptografada.
+
 Em Java, basta `DriverManager.getConnection("jdbc:trevo:/caminho/do/trevo.toml")`. Sem arquivo, use `jdbc:trevo:`
 com uma propriedade por banco, como `source.vendas` = `postgres://…`.
 
@@ -62,26 +65,114 @@ O Trevo manda para cada banco o que dá e faz o resto:
   banco não muda o resultado.
 - **As chaves do join.** Ele lê primeiro a tabela menor e pede ao outro banco só as chaves que combinam, até 5.000.
 
-Nos bancos de teste, juntar 4 clientes no MySQL com 1.000.000 de acessos no ClickHouse e 300.000 pedidos no PostgreSQL
-leva 19 ms, contra 129 ms sem mandar as chaves. Estava tudo no mesmo computador; pela rede, a diferença cresce com
-as linhas que deixam de viajar. O motor usou 22 MB de RAM ao conectar e 42 MB nessa consulta.
+- **Consultas inteiras.** Quando está tudo no mesmo banco, ele faz sozinho os joins, as agregações, o ORDER BY e o LIMIT,
+  desde que isso não possa mudar o resultado.
 
-`explain analyze select …` mostra o SQL que cada banco recebeu.
+`explain analyze select …` mostra o que cada banco recebeu. `run_at_source = false`, no começo do `trevo.toml`, tira os
+joins e as agregações dos bancos.
 
-**Agregações não são enviadas.** `select count(*) from vendas.pedidos` traz um valor por linha. Quando um banco sozinho
-pode responder, deixe com ele:
+Para escrever uma consulta no SQL do próprio banco, use `remote()`. O resultado entra em joins como qualquer tabela:
 
 ```sql
 select * from remote('vendas', 'select status, count(*) as n from pedidos group by status')
 ```
 
-`remote()` recebe um SELECT no SQL daquele banco, e o resultado entra em joins como qualquer tabela.
+Com `cache_seconds = 60` no começo do arquivo, repetir uma consulta em até um minuto dá o mesmo resultado sem perguntar de novo aos bancos.
+
+## Alterar dados
+
+```toml
+[sources]
+metas = { url = "sqlite:/home/ana/metas.sqlite", writable = true }
+```
+
+```sql
+insert into metas.resumo (cliente, total)
+select c.nome, sum(p.total) from crm.clientes c join vendas.pedidos p on p.cliente_id = c.id group by c.nome;
+
+update metas.resumo set total = 0 where cliente in (select nome from crm.clientes where vip = 0);
+
+execute on metas create index por_cliente on resumo (cliente);
+```
+
+- **Cada comando é uma transação** no banco que ele altera: ou grava tudo, ou nada. Não existe transação entre bancos nem
+  entre comandos, então um `rollback()` depois de uma alteração é um erro e não desfaz nada.
+- Quando a condição precisa de dados de outro banco, o Trevo altera as linhas pela chave primária. Se alguma delas
+  mudou nesse meio-tempo, o comando falha e nada é gravado.
+- `execute on fonte …` manda o comando como está, no SQL daquele banco.
+- O ClickHouse não tem transações: um INSERT que falha no meio deixa o que já foi enviado. UPDATE e DELETE precisam de uma
+  condição que o ClickHouse consiga conferir sozinho.
+- MongoDB, Splunk e ServiceNow são só para leitura.
+
+## Outras fontes
+
+```toml
+[sources.legado]
+url = "jdbc:oracle:thin:@db.example.com:1521/ERP"
+driver = "/home/ana/drivers/ojdbc11.jar"
+user = "ana"
+password = "enc:…"
+include = ["ERP.*"]
+
+[sources]
+loja     = "mongodb://ana:${SENHA_LOJA}@mongo.example.com/loja?authSource=admin"
+logs     = "splunk://ana:${SENHA_LOGS}@splunk.example.com:8089/?earliest=-7d"
+chamados = "servicenow://ana:${SENHA_CHAMADOS}@acme.service-now.com/?tables=incident,problem"
+```
+
+- **JDBC**: o driver roda em um processo Java próprio. Os testes cobrem Oracle, SQL Server, H2, HSQLDB e Derby. Os outros
+  bancos recebem só o SQL mais simples, e o Trevo faz o resto.
+- **MongoDB**: as colunas vêm dos primeiros 200 documentos. `endereco.cidade` vira `endereco_cidade`, e um array de
+  documentos vira uma tabela: `pedidos_itens`, com `parent_id` e `position`. Se um documento seguinte tiver outro tipo no
+  campo, é um erro, não um valor errado. O `remote()` recebe `{"aggregate": "pedidos", "pipeline": […]}`.
+- **Splunk**: cada índice é uma tabela, com os campos dos eventos mais recentes. Condições em `_time` viram o intervalo da
+  busca. O `remote()` recebe uma busca em SPL. `verify=false` aceita um certificado feito pelo próprio servidor.
+- **ServiceNow**: sem `tables=`, só as mais comuns aparecem. O `remote()` recebe `incident?active=true^priority=1`.
+- Splunk e ServiceNow foram testados com servidores que os imitam, não com os reais. Se algo não funcionar,
+  [abra uma issue](https://github.com/Ferrugem-de-Minas/trevo/issues).
+
+## Configuração
+
+| Opção de uma fonte | O que faz |
+| --- | --- |
+| `url` | o endereço; só `nome = "url"` é a forma curta |
+| `user`, `password` | quando não estão na URL |
+| `writable` | `true` permite alterações |
+| `include`, `exclude` | quais tabelas aparecem, como `["public.*", "tmp_*"]` |
+| `driver`, `class`, `properties` | o JAR, a classe e as propriedades de um driver JDBC |
+
+Uma senha pode ser criptografada com `trevo encrypt`, que mostra um texto começando com `enc:`. A chave fica em
+`~/.config/trevo/key` (`%APPDATA%\trevo\key` no Windows), ou vem de uma frase em `TREVO_KEY`, que é como o mesmo arquivo
+funciona em outro computador. Isso protege um arquivo que vazou, não um computador invadido.
+
+Funções de outros bancos também funcionam, como `year`, `dateadd`, `iif`, `ifnull`, `len`, `charindex` e `group_concat`. Para achar a mesma
+pessoa com duas grafias, existem `match_text(a, b)`, `match_number(a, b, tolerancia)`, `match_date(a, b, segundos)` e `similarity(a, b)`. Você
+pode escrever as suas em SQL:
+
+```toml
+[functions]
+margem = "($1 - $2) / $1"
+```
+
+## Em Java
+
+```java
+var source = new TrevoDataSource();      // também é um ConnectionPoolDataSource
+source.setFile("/caminho/do/trevo.toml");
+try (var connection = source.getConnection()) {
+    var trevo = connection.unwrap(TrevoConnection.class);
+    trevo.putSource("extra", "sqlite:/tmp/extra.sqlite");   // só nesta conexão
+    trevo.refresh("vendas");                                // lê as tabelas de novo
+}
+```
+
+Sem arquivo, as opções são propriedades: `source.vendas` = `postgres://…`, `source.vendas.writable` = `true`, `cache_seconds` = `60`.
 
 ## Bom saber
 
 - Cada tabela é lida na sua própria transação, então uma consulta entre bancos não vê todos no mesmo instante.
-- As tabelas e colunas são lidas ao abrir a conexão. Reconecte para ver as novas.
-- Um join guarda o lado menor na memória. Acima de 1 GB a consulta falha em vez de esgotar o computador; mude com
+- As tabelas e colunas são lidas ao abrir a conexão. Reconecte, ou chame `refresh`, para ver as novas.
+- O Trevo usa até 1 GB de memória. Um join que precisa de mais vai para o disco, o que é mais lento; mude o limite com
   `memory_limit_mb = 4096` no começo do `trevo.toml`.
 - Tipos sem equivalente (JSON, arrays, enums, intervalos…) chegam como texto.
 - `numeric` sem precisão declarada é arredondado para 20 casas decimais. O `DateTime64` do ClickHouse mantém microssegundos.
@@ -98,7 +189,8 @@ select * from remote('vendas', 'select status, count(*) as n from pedidos group 
 ## Sem Java
 
 ```sh
-cargo run --release -- query trevo.toml "select * from vendas.pedidos limit 5"
+cargo install --git https://github.com/Ferrugem-de-Minas/trevo
+trevo query trevo.toml "select * from vendas.pedidos limit 5"
 ```
 
 ## Desenvolvimento
@@ -112,11 +204,15 @@ jdbc/test.sh                         # monta o JAR e testa por JDBC
 
 | Onde | O quê |
 | --- | --- |
-| `src/sources/` | um conector por banco: lista tabelas, converte tipos, transmite linhas |
-| `src/pushdown.rs` | quais filtros vão para o banco, e como são escritos |
-| `src/table.rs` | tabelas remotas dentro do DataFusion, e o `remote()` |
-| `src/protocol.rs`, `jdbc/src/…/Wire.java` | os dois lados da conversa entre o motor e o driver |
+| `src/domain/` | tipos, valores e dialetos de SQL; não conhece rede nem os planos do DataFusion |
+| `src/application/` | o motor: o que vai para cada banco, escritas, funções, cache |
+| `src/infrastructure/` | a configuração, as senhas criptografadas e um conector por tipo de fonte |
+| `src/interface/protocol.rs`, `jdbc/src/…/Wire.java` | os dois lados da conversa entre o motor e o driver |
 | `jdbc/src/` | o driver JDBC, sem dependências |
+| `jdbc/src/…/bridge/` | o processo Java que roda os drivers JDBC dos outros bancos |
+
+O `tests/jdbc.rs` precisa dos drivers que o `dev/drivers.sh` baixa, e o `tests/servers.rs` precisa do `dev/servers.yml`. O
+[CI](.github/workflows/ci.yml) mostra as variáveis de cada um.
 
 A regra mais importante: **mandar um filtro pode trazer linhas a mais, nunca a menos.** Um teste compara, para cada coluna,
 valor e operador, o resultado com e sem o envio do filtro.
