@@ -22,6 +22,8 @@ use super::functions::Functions;
 use super::ports::{Connect, Settings, Source, SourceSettings};
 use super::writes;
 
+const ONLY_QUERIES: &str = "this statement changes data, and only queries are allowed here";
+
 pub struct Engine {
     ctx: SessionContext,
     /// The same, for queries whose joins don't fit in memory.
@@ -154,7 +156,20 @@ impl Engine {
 
     /// Runs any statement.
     pub async fn run(&self, sql: &str, params: Vec<ScalarValue>, max_rows: Option<usize>) -> Result<Outcome, String> {
+        self.perform(sql, params, max_rows, true).await
+    }
+
+    async fn perform(
+        &self,
+        sql: &str,
+        params: Vec<ScalarValue>,
+        max_rows: Option<usize>,
+        changes: bool,
+    ) -> Result<Outcome, String> {
         if let Some((name, native)) = execute_on(sql) {
+            if !changes {
+                return Err(ONLY_QUERIES.into());
+            }
             return self.execute_on(name, native).await.map(Outcome::Changed);
         }
         let mut statement = {
@@ -163,7 +178,7 @@ impl Engine {
             state.sql_to_statement(sql, &dialect).map_err(message)?
         };
         self.functions.apply(&mut statement)?;
-        self.run_statement(sql, statement, params, max_rows).await.map_err(message)
+        self.run_statement(sql, statement, params, max_rows, changes).await.map_err(message)
     }
 
     async fn run_statement(
@@ -172,6 +187,7 @@ impl Engine {
         mut statement: Statement,
         params: Vec<ScalarValue>,
         max_rows: Option<usize>,
+        changes: bool,
     ) -> Result<Outcome, DataFusionError> {
         let options =
             SQLOptions::new().with_allow_ddl(false).with_allow_dml(true).with_allow_copy(false).with_allow_statements(false);
@@ -188,6 +204,9 @@ impl Engine {
             plan = plan.with_param_values(params)?;
         }
         if let LogicalPlan::Dml(dml) = &plan {
+            if !changes {
+                return Err(DataFusionError::Plan(ONLY_QUERIES.into()));
+            }
             let changed = writes::write(&self.ctx, dml, named).await;
             self.forget();
             return Ok(Outcome::Changed(changed?));
@@ -262,9 +281,9 @@ impl Engine {
         params: Vec<ScalarValue>,
         max_rows: Option<usize>,
     ) -> Result<SendableRecordBatchStream, String> {
-        match self.run(sql, params, max_rows).await? {
+        match self.perform(sql, params, max_rows, false).await? {
             Outcome::Rows(rows) => Ok(rows),
-            Outcome::Changed(_) => Err("this statement gives no rows".into()),
+            Outcome::Changed(_) => Err(ONLY_QUERIES.into()),
         }
     }
 

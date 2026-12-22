@@ -3,6 +3,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
 import java.time.*;
+import io.github.ferrugemdeminas.trevo.TrevoConnection;
+import io.github.ferrugemdeminas.trevo.TrevoDataSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -54,12 +56,18 @@ public class DriverTest {
             test("cancel and timeout", () -> cancel(c));
             test("read only", () -> {
                 equal(true, c.isReadOnly());
-                fails("only reads", () -> c.createStatement().executeUpdate("delete from vendas.vazia"));
-                fails("not supported", () -> c.createStatement().execute("delete from vendas.vazia"));
+                fails("read-only", () -> c.createStatement().executeUpdate("delete from vendas.vazia"));
+                fails("only queries", () -> c.createStatement().executeQuery("delete from vendas.vazia"));
             });
             test("session", () -> session(c));
+            test("sources at run time", () -> sources(c));
         }
         test("properties", DriverTest::properties);
+        test("writes", DriverTest::writes);
+        test("data source and pool", DriverTest::pool);
+        // The JAR of H2, which test.sh downloads.
+        String h2 = System.getProperty("h2");
+        if (h2 != null) test("bridge", () -> bridge(h2));
         test("engine crash", () -> crash(url));
     }
 
@@ -105,7 +113,7 @@ public class DriverTest {
 
     static void metadata(Connection c) throws Exception {
         DatabaseMetaData m = c.getMetaData();
-        equal("crm crm_maria eventos metas vendas", rows(m.getCatalogs(), "TABLE_CAT"));
+        equal("crm crm_maria eventos loja metas vendas", rows(m.getCatalogs(), "TABLE_CAT"));
         equal("Arquivo|vendas public|vendas", rows(m.getSchemas("vendas", null), "TABLE_SCHEM", "TABLE_CATALOG"));
         equal("pedidos|TABLE pedidos_recentes|VIEW", rows(m.getTables("vendas", "public", "pedidos%", null), "TABLE_NAME", "TABLE_TYPE"));
         equal("pedidos", rows(m.getTables("vendas", "%", "pedidos%", new String[] {"TABLE"}), "TABLE_NAME"));
@@ -203,6 +211,122 @@ public class DriverTest {
         equal(null, c.getCatalog());
         fails("does not support", () -> c.prepareCall("x"));
         equal(true, c.unwrap(Connection.class) == c);
+    }
+
+    static void sources(Connection c) throws Exception {
+        TrevoConnection t = c.unwrap(TrevoConnection.class);
+        t.putSource("outra", "sqlite:dev/metas.sqlite");
+        equal("3", rows(c.createStatement().executeQuery("select count(*) n from outra.metas"), "n"));
+        equal("metas", rows(c.getMetaData().getTables("outra", null, "metas", null), "TABLE_NAME"));
+        t.refresh("outra");
+        fails("source nova", () -> t.putSource("nova", "sqlite:/nada/x.sqlite"));
+        equal(true, t.removeSource("outra"));
+        equal(false, t.removeSource("outra"));
+        equal("", rows(c.getMetaData().getTables("outra", null, null, null), "TABLE_NAME"));
+    }
+
+    static void writes() throws Exception {
+        Path file = Files.createTempFile("trevo", ".sqlite");
+        Properties p = new Properties();
+        p.setProperty("source.a", "sqlite:" + file);
+        p.setProperty("source.a.writable", "true");
+        p.setProperty("source.metas", "sqlite:dev/metas.sqlite");
+        try (Connection c = DriverManager.getConnection("jdbc:trevo:", p); Statement s = c.createStatement()) {
+            equal(false, c.isReadOnly());
+            s.execute("execute on a create table t (id integer primary key, nome text, dados blob)");
+            equal("t", rows(c.getMetaData().getTables("a", null, null, null), "TABLE_NAME"));
+            equal(false, s.execute("insert into a.t (id, nome) values (1, 'um'), (2, 'dois')"));
+            equal(2, s.getUpdateCount());
+            equal(null, s.getResultSet());
+            equal(false, s.getMoreResults());
+            equal(-1, s.getUpdateCount());
+            try (PreparedStatement i = c.prepareStatement("insert into a.t (id, nome, dados) values (?, ?, ?)")) {
+                equal(3, i.getParameterMetaData().getParameterCount());
+                for (int n = 3; n <= 5; n++) {
+                    i.setInt(1, n);
+                    i.setClob(2, new java.io.StringReader("n'" + n));
+                    Blob blob = c.createBlob();
+                    blob.setBytes(1, new byte[] {1, 2, (byte) n});
+                    i.setBlob(3, blob);
+                    i.addBatch();
+                }
+                equal("[1, 1, 1]", java.util.Arrays.toString(i.executeBatch()));
+            }
+            try (ResultSet r = s.executeQuery("select nome, dados from a.t where id = 4")) {
+                r.next();
+                equal("n'4", r.getClob(1).getSubString(1, 10));
+                equal(3L, r.getBlob("dados").length());
+                equal((byte) 4, r.getBlob("dados").getBytes(3, 5)[0]);
+            }
+            equal(5, s.executeUpdate("update a.t set nome = 'x'"));
+            s.addBatch("delete from a.t where id = 1");
+            s.addBatch("insert into a.t (id) values (2)");
+            s.addBatch("delete from a.t");
+            fails("Statement 2 of the batch failed", s::executeBatch);
+            equal("4", rows(s.executeQuery("select count(*) n from a.t"), "n"));
+            fails("only queries", () -> s.executeQuery("delete from a.t"));
+            fails("read-only", () -> s.executeUpdate("delete from metas.metas"));
+            c.setAutoCommit(false);
+            c.rollback();
+            equal(1, s.executeUpdate("delete from a.t where id = 5"));
+            fails("nothing to undo", c::rollback);
+            equal(1, s.executeUpdate("delete from a.t where id = 4"));
+            c.commit();
+            c.rollback();
+            c.setReadOnly(true);
+            fails("only queries", () -> s.executeUpdate("delete from a.t"));
+            fails("only queries", () -> s.executeUpdate("execute on a drop table t"));
+            equal("2", rows(s.executeQuery("select count(*) n from a.t"), "n"));
+        } finally {
+            Files.delete(file);
+        }
+    }
+
+    static void pool() throws Exception {
+        TrevoDataSource source = new TrevoDataSource();
+        source.setFile(Path.of("dev/trevo.toml").toAbsolutePath().toString());
+        try (Connection c = source.getConnection()) {
+            equal(true, c.isValid(2));
+        }
+        javax.sql.PooledConnection pooled = source.getPooledConnection();
+        int[] returned = {0, 0};
+        pooled.addConnectionEventListener(new javax.sql.ConnectionEventListener() {
+            public void connectionClosed(javax.sql.ConnectionEvent e) {
+                if (e.getSource() == pooled) returned[0]++;
+            }
+
+            public void connectionErrorOccurred(javax.sql.ConnectionEvent e) {
+                returned[1]++;
+            }
+        });
+        Connection first = pooled.getConnection();
+        first.setCatalog("crm");
+        Statement s = first.createStatement();
+        equal(first, s.getConnection());
+        first.close();
+        first.close();
+        equal(1, returned[0]);
+        equal(true, first.isClosed());
+        fails("closed", first::createStatement);
+        fails("closed", () -> s.executeQuery("select 1"));
+        Connection second = pooled.getConnection();
+        equal(null, second.getCatalog());
+        equal(true, second.createStatement().executeQuery("select 1").next());
+        pooled.close();
+        fails("closed", second::createStatement);
+    }
+
+    /** The driver starts itself again to reach a database that only has a JDBC driver. */
+    static void bridge(String jars) throws Exception {
+        Properties p = new Properties();
+        p.setProperty("source.h", "jdbc:h2:mem:t;DB_CLOSE_DELAY=-1");
+        p.setProperty("source.h.driver", jars);
+        p.setProperty("source.h.writable", "true");
+        try (Connection c = DriverManager.getConnection("jdbc:trevo:", p); Statement s = c.createStatement()) {
+            s.execute("execute on h create table t (id int primary key, nome varchar(20))");
+            equal(1, s.executeUpdate("insert into h.t values (1, 'Ação')"));
+            equal("Ação", rows(s.executeQuery("select nome from h.t where id = 1"), "nome"));
+        }
     }
 
     static void properties() throws Exception {

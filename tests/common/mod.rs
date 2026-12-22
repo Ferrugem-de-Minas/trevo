@@ -7,7 +7,7 @@ use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::ScalarValue;
 use futures::StreamExt;
-use trevo::application::engine::{message, Engine};
+use trevo::application::engine::{message, Engine, Outcome};
 use trevo::infrastructure::{config::Config, sources::Connector};
 
 /// dev/trevo.toml after a change. `None` without TREVO_TEST_DATABASES.
@@ -25,8 +25,12 @@ pub async fn configured(change: impl Fn(&str) -> String) -> Option<Engine> {
     Some(engine)
 }
 
+/// A change gives no rows.
 pub async fn run(e: &Engine, sql: &str, params: Vec<ScalarValue>) -> Result<Vec<RecordBatch>, String> {
-    let mut stream = e.query(sql, params, None).await?;
+    let mut stream = match e.run(sql, params, None).await? {
+        Outcome::Rows(rows) => rows,
+        Outcome::Changed(_) => return Ok(vec![]),
+    };
     let mut out = vec![];
     while let Some(b) = stream.next().await {
         out.push(b.map_err(message)?);

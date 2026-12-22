@@ -30,6 +30,37 @@ pub struct Config {
 }
 
 impl Config {
+    /// The same options written as pairs, which is how JDBC has them:
+    /// `source.sales = postgres://...`, `source.sales.writable = true`,
+    /// `source.sales.properties.role = x`, `function.margin = ...`, `cache_seconds = 60`.
+    pub fn from_pairs(pairs: &[(String, String)]) -> Result<Settings, String> {
+        let mut config = Config::of(BTreeMap::new());
+        let mut sources: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (key, value) in pairs {
+            let bad = || format!("the property {key} can't be {value:?}");
+            match key.split_once('.') {
+                Some(("source", rest)) => {
+                    let (name, option) = rest.split_once('.').unwrap_or((rest, "url"));
+                    sources.entry(name.into()).or_default().push((option.into(), value.clone()));
+                }
+                Some(("function", name)) => {
+                    config.functions.insert(name.into(), value.clone());
+                }
+                _ => match key.as_str() {
+                    "memory_limit_mb" => config.memory_limit_mb = value.trim().parse().map_err(|_| bad())?,
+                    "cache_seconds" => config.cache_seconds = value.trim().parse().map_err(|_| bad())?,
+                    "run_at_source" => config.run_at_source = value.trim().parse().map_err(|_| bad())?,
+                    _ => return Err(format!("unknown property {key}")),
+                },
+            }
+        }
+        for (name, options) in sources {
+            let source = Source::from_pairs(&options).map_err(|e| format!("source {name}: {e}"))?;
+            config.sources.insert(name, Entry::Full(source));
+        }
+        config.resolve(|name| std::env::var(name).ok())
+    }
+
     /// Only sources; the rest as it is when the file says nothing.
     pub fn of(sources: BTreeMap<String, Entry>) -> Self {
         Self { sources, memory_limit_mb: DEFAULT_MEMORY_MB, run_at_source: true, cache_seconds: 0, functions: BTreeMap::new() }
@@ -111,13 +142,43 @@ impl Config {
 }
 
 impl Source {
+    /// Lists are separated by commas.
+    fn from_pairs(pairs: &[(String, String)]) -> Result<Self, String> {
+        let mut source = Source::default();
+        let list = |v: &str| v.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>();
+        for (key, value) in pairs {
+            let text = value.clone();
+            match key.as_str() {
+                "url" => source.url = text,
+                "user" => source.user = text,
+                "password" => source.password = text,
+                "class" => source.class = text,
+                "driver" => source.driver = Jars::Many(list(value)),
+                "include" => source.include = list(value),
+                "exclude" => source.exclude = list(value),
+                "writable" => source.writable = value.trim().parse().map_err(|_| "writable must be true or false")?,
+                _ => match key.strip_prefix("properties.") {
+                    Some(name) => {
+                        source.properties.insert(name.into(), text);
+                    }
+                    None => return Err(format!("unknown option {key}")),
+                },
+            }
+        }
+        if source.url.is_empty() {
+            return Err("it has no url".into());
+        }
+        Ok(source)
+    }
+
     fn settings(self, env: &impl Fn(&str) -> Option<String>) -> Result<SourceSettings, String> {
         let jdbc = self.url.starts_with("jdbc:");
         let driver = match self.driver {
             Jars::One(path) => vec![path],
             Jars::Many(paths) => paths,
         };
-        if !jdbc && !(driver.is_empty() && self.class.is_empty() && self.properties.is_empty()) {
+        let plain = driver.is_empty() && self.class.is_empty() && self.properties.is_empty();
+        if !jdbc && !plain {
             return Err("driver, class and properties are only for URLs that start with jdbc:".into());
         }
         let reveal = |text: &str| secrets::reveal(&expand(text, env, false)?);
@@ -230,6 +291,28 @@ mod tests {
         assert!(!c.sources["a"].writable && c.sources["b"].writable);
         assert_eq!(c.sources["b"].exclude, ["tmp_*"]);
         assert!(Config::from_toml("[sources]\na = { url = 'x', writeable = true }").is_err());
+    }
+
+    #[test]
+    fn pairs_say_the_same_as_the_file() {
+        let pairs = |list: &[(&str, &str)]| {
+            Config::from_pairs(&list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>())
+        };
+        let c = pairs(&[
+            ("source.a", "jdbc:x:y"),
+            ("source.a.writable", "true"),
+            ("source.a.driver", "x.jar, y.jar"),
+            ("source.a.properties.a.b", "c"),
+            ("function.dobro", "$1 * 2"),
+            ("cache_seconds", "5"),
+        ])
+        .unwrap();
+        let a = &c.sources["a"];
+        assert!(a.writable && a.jdbc.driver == ["x.jar", "y.jar"] && a.jdbc.properties["a.b"] == "c");
+        assert!(c.cache.as_secs() == 5 && c.functions["dobro"] == "$1 * 2");
+        for wrong in [("source.a.writeable", "true"), ("source.b.writable", "true"), ("cache", "5"), ("cache_seconds", "x")] {
+            assert!(pairs(&[("source.a", "x"), wrong]).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

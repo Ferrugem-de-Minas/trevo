@@ -6,10 +6,11 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** What exists in the sources, as the engine saw it when the connection opened. */
+/** What exists in the sources, as the engine last saw it. */
 final class Catalog {
     static final class Source {
         String name, kind, defaultSchema;
+        boolean writable;
         final List<Table> tables = new ArrayList<>();
     }
 
@@ -37,6 +38,7 @@ final class Catalog {
                 source.name = Wire.text(in);
                 source.kind = Wire.text(in);
                 source.defaultSchema = Wire.text(in);
+                source.writable = in.readBoolean();
                 for (int t = in.readInt(); t > 0; t--) {
                     Table table = new Table();
                     table.schema = Wire.text(in);

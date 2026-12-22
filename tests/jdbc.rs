@@ -67,7 +67,7 @@ derby = {{ url = 'jdbc:derby:memory:{name};create=true', driver = [{}], class = 
 fn literals(sql: &str) -> String {
     let mut out = sql.to_string();
     for word in ["date", "timestamp", "time"] {
-        out = out.replace(&format!("{word}('"), &format!("{word} '")).replace("')", "'").replace("100%'", "100%'");
+        out = out.replace(&format!("{word}('"), &format!("{word} '")).replace("')", "'");
     }
     // The parenthesis that closes VALUES may have gone with the others.
     if out.contains("values (") && !out.trim_end().ends_with(')') {

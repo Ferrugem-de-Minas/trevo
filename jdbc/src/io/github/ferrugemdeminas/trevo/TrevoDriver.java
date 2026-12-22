@@ -6,6 +6,7 @@ import java.sql.DriverManager;
 import java.sql.DriverPropertyInfo;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.Map;
 import java.util.Properties;
 import java.util.logging.Logger;
 
@@ -14,6 +15,12 @@ import java.util.logging.Logger;
  */
 public final class TrevoDriver implements Driver {
     static final String PREFIX = "jdbc:trevo:";
+    /** The properties besides source.* and function.*, which only count when there is no file. */
+    static final Map<String, String> OPTIONS = new java.util.TreeMap<>(Map.of(
+            "memory_limit_mb", "Memory for joins, sorts and aggregations (default: 1024)",
+            "run_at_source", "false makes Trevo do every join and aggregation itself (default: true)",
+            "cache_seconds", "For how long a repeated query may get the same result without asking the databases (default: 0)",
+            "engine", "Path of a trevo program to use instead of the one inside the JAR"));
     static final int MAJOR, MINOR;
     static final String VERSION;
 
@@ -43,11 +50,11 @@ public final class TrevoDriver implements Driver {
 
     @Override
     public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
-        DriverPropertyInfo memory = new DriverPropertyInfo("memory_limit_mb", null);
-        memory.description = "Memory for joins, sorts and aggregations, when the sources come from properties (default: 1024)";
-        DriverPropertyInfo engine = new DriverPropertyInfo("engine", null);
-        engine.description = "Path of a trevo program to use instead of the one inside the JAR";
-        return new DriverPropertyInfo[] {memory, engine};
+        return OPTIONS.entrySet().stream().map(option -> {
+            DriverPropertyInfo property = new DriverPropertyInfo(option.getKey(), info == null ? null : info.getProperty(option.getKey()));
+            property.description = option.getValue();
+            return property;
+        }).toArray(DriverPropertyInfo[]::new);
     }
 
     @Override

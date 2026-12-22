@@ -1,0 +1,14 @@
+# Databases that Trevo only reaches through JDBC. They are heavy, so they stay apart:
+#   docker compose -f dev/servers.yml up -d --wait
+name: trevo-servers
+services:
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    environment: { ORACLE_PASSWORD: trevo, APP_USER: trevo, APP_USER_PASSWORD: trevo }
+    ports: ["127.0.0.1:56521:1521"]
+    healthcheck: { test: ["CMD", "healthcheck.sh"], interval: 5s, retries: 60 }
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment: { ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: "Trevo-2026", MSSQL_PID: Developer }
+    ports: ["127.0.0.1:56433:1433"]
+    healthcheck: { test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Trevo-2026 -Q 'select 1'"], interval: 5s, retries: 60 }

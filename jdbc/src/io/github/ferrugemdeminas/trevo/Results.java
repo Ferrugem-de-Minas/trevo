@@ -281,6 +281,24 @@ final class Results {
         return v == null ? null : new StringReader(v);
     }
 
+    public java.sql.Blob getBlob(int i) throws SQLException {
+        byte[] v = getBytes(i);
+        return v == null ? null : Lob.blob(v);
+    }
+
+    public java.sql.Clob getClob(int i) throws SQLException {
+        String v = getString(i);
+        return v == null ? null : Lob.clob(v);
+    }
+
+    public java.sql.NClob getNClob(int i) throws SQLException {
+        String v = getString(i);
+        return v == null ? null : Lob.clob(v);
+    }
+
+    public java.sql.Blob getBlob(String c) throws SQLException { return getBlob(findColumn(c)); }
+    public java.sql.Clob getClob(String c) throws SQLException { return getClob(findColumn(c)); }
+    public java.sql.NClob getNClob(String c) throws SQLException { return getNClob(findColumn(c)); }
     public String getString(String c) throws SQLException { return getString(findColumn(c)); }
     public String getNString(String c) throws SQLException { return getString(findColumn(c)); }
     public BigDecimal getBigDecimal(String c) throws SQLException { return getBigDecimal(findColumn(c)); }

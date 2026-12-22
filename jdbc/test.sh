@@ -6,5 +6,6 @@ cd "$(dirname "$0")/.."
 jdbc/build.sh
 rm -rf dist/test
 mkdir -p dist/test
-javac -encoding UTF-8 -d dist/test jdbc/test/DriverTest.java
-"${JAVA:-java}" -cp "$(ls dist/trevo-jdbc-*.jar):dist/test" DriverTest
+dev/drivers.sh dist/drivers
+javac -encoding UTF-8 -cp "$(ls dist/trevo-jdbc-*.jar)" -d dist/test jdbc/test/DriverTest.java
+"${JAVA:-java}" "-Dh2=$(ls dist/drivers/h2-*.jar)" -cp "$(ls dist/trevo-jdbc-*.jar):dist/test" DriverTest

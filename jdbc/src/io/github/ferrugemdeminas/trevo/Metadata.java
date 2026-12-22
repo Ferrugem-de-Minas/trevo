@@ -151,9 +151,11 @@ final class Metadata {
                 rows);
     }
 
-    public Connection getConnection() { return session.connection; }
+    public Connection getConnection() { return session.shown; }
     public String getURL() { return session.url; }
-    public boolean isReadOnly() { return true; }
+    public boolean isReadOnly() throws SQLException { return !session.writable(); }
+    public boolean supportsBatchUpdates() { return true; }
+    public boolean supportsDataManipulationTransactionsOnly() { return false; }
     public String getDatabaseProductName() { return "Trevo"; }
     public String getDatabaseProductVersion() { return TrevoDriver.VERSION; }
     public int getDatabaseMajorVersion() { return TrevoDriver.MAJOR; }

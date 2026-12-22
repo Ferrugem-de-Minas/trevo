@@ -28,10 +28,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The engine, running in a process of its own: if it crashes, the program that uses the driver goes on.
- * The messages are described in src/protocol.rs.
+ * The messages are described in src/interface/protocol.rs.
  */
 final class Wire {
-    static final int OPEN = 1, METADATA = 2, EXECUTE = 3, FETCH = 4, CLOSE = 5, CANCEL = 6, USE = 7;
+    static final int OPEN = 1, METADATA = 2, EXECUTE = 3, FETCH = 4, CLOSE = 5, CANCEL = 6, USE = 7,
+            PUT_SOURCE = 8, REMOVE_SOURCE = 9, REFRESH = 10;
 
     interface Body {
         void write(DataOutputStream out) throws IOException;
@@ -47,13 +48,29 @@ final class Wire {
     Wire(String engine) throws SQLException {
         try {
             String program = engine != null ? engine : extract().toString();
-            process = new ProcessBuilder(program, "serve").start();
+            ProcessBuilder builder = new ProcessBuilder(program, "serve");
+            // For the sources that need a JDBC driver, which run in this same Java.
+            Map<String, String> env = builder.environment();
+            env.putIfAbsent("TREVO_JAVA", Path.of(System.getProperty("java.home"), "bin", "java").toString());
+            String jar = jar();
+            if (jar != null) env.putIfAbsent("TREVO_JAR", jar);
+            process = builder.start();
         } catch (IOException e) {
             throw new SQLNonTransientConnectionException("Can't start the Trevo engine: " + e.getMessage(), "08001", e);
         }
         out = new DataOutputStream(new BufferedOutputStream(process.getOutputStream()));
         daemon("trevo-log", this::readLog);
         daemon("trevo-answers", this::readAnswers);
+    }
+
+    /** Where this class came from. */
+    private static String jar() {
+        try {
+            return Path.of(Wire.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        } catch (Exception e) {
+            // Only the sources that need it will complain.
+            return null;
+        }
     }
 
     private static void daemon(String name, Runnable work) {
@@ -181,6 +198,14 @@ final class Wire {
 
     static void put(DataOutputStream out, String value) throws IOException {
         put(out, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static void put(DataOutputStream out, Map<String, String> pairs) throws IOException {
+        out.writeInt(pairs.size());
+        for (Map.Entry<String, String> pair : pairs.entrySet()) {
+            put(out, pair.getKey());
+            put(out, pair.getValue());
+        }
     }
 
     static void putOptional(DataOutputStream out, String value) throws IOException {

@@ -2,13 +2,15 @@ use std::process::ExitCode;
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use futures::StreamExt;
-use trevo::application::engine::{self, Engine};
-use trevo::infrastructure::{config::Config, sources};
-use trevo::interface::protocol;
+use trevo::application::engine::{self, Engine, Outcome};
+use trevo::infrastructure::{config::Config, secrets, sources};
+use trevo::interface::{protocol, setup};
 
 const USAGE: &str = "Trevo: one SQL query across several databases
 
-  trevo query <config.toml> <sql>   run a query and print the result
+  trevo init <config.toml>          ask about your databases and write the file, or add to it
+  trevo query <config.toml> <sql>   run a statement and print the result
+  trevo encrypt                     encrypt a password, to paste it in the file
   trevo serve                       talk to the JDBC driver over stdin and stdout
   trevo --version";
 
@@ -20,7 +22,9 @@ async fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["serve"] => protocol::serve(tokio::io::stdin(), tokio::io::stdout()).await.map_err(|e| e.to_string()),
+        ["init", path] => setup::run(path).await,
         ["query", config, sql] => query(config, sql).await,
+        ["encrypt"] => setup::password("Password").and_then(|p| secrets::hide(&p)).map(|text| println!("{text}")),
         ["--version"] => {
             println!("trevo {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -46,7 +50,13 @@ async fn query(path: &str, sql: &str) -> Result<(), String> {
             eprintln!("warning: source {} is unavailable: {e}", m.name);
         }
     }
-    let mut rows = engine.query(sql, vec![], None).await?;
+    let mut rows = match engine.run(sql, vec![], None).await? {
+        Outcome::Rows(rows) => rows,
+        Outcome::Changed(count) => {
+            eprintln!("{count} rows changed");
+            return Ok(());
+        }
+    };
     let mut count = 0;
     while let Some(batch) = rows.next().await {
         let batch = batch.map_err(engine::message)?;

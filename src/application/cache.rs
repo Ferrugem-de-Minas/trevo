@@ -17,11 +17,14 @@ pub struct Kept {
     pub batches: Vec<RecordBatch>,
 }
 
+/// When it was kept, its size and itself.
+type Results = HashMap<String, (Instant, usize, Kept)>;
+
 pub struct Cache {
     lifetime: Duration,
     /// The second number changes with each write, so that a result read before
     /// it is not kept after it.
-    results: Mutex<(HashMap<String, (Instant, usize, Kept)>, u64)>,
+    results: Mutex<(Results, u64)>,
 }
 
 impl Cache {

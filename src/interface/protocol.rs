@@ -16,11 +16,10 @@ use futures::{FutureExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 
-use crate::application::engine::{message, Engine};
-use crate::application::ports::DEFAULT_MEMORY_MB;
+use crate::application::engine::{message, Engine, Outcome};
 use crate::domain::types::{ColType, WIDE_DECIMAL};
 use crate::domain::values::parse_decimal;
-use crate::infrastructure::config::{Config, Entry};
+use crate::infrastructure::config::Config;
 use crate::infrastructure::sources::Connector;
 
 /// Rows per answer.
@@ -36,6 +35,9 @@ mod op {
     pub const CLOSE: u8 = 5;
     pub const CANCEL: u8 = 6;
     pub const USE: u8 = 7;
+    pub const PUT_SOURCE: u8 = 8;
+    pub const REMOVE_SOURCE: u8 = 9;
+    pub const REFRESH: u8 = 10;
 }
 
 struct Cursor {
@@ -141,13 +143,7 @@ impl Server {
                     let text = std::fs::read_to_string(&path).map_err(|e| format!("can't read {path}: {e}"))?;
                     Config::from_toml(&text)?
                 } else {
-                    let memory_limit_mb = match r.u32()? {
-                        0 => DEFAULT_MEMORY_MB,
-                        mb => mb as usize,
-                    };
-                    let count = r.u32()?;
-                    let sources = (0..count).map(|_| Ok((r.str()?, Entry::Url(r.str()?)))).collect::<Result<_, String>>()?;
-                    Config { memory_limit_mb, ..Config::of(sources) }.resolve(|name| std::env::var(name).ok())?
+                    Config::from_pairs(&r.pairs()?)?
                 };
                 let engine = Engine::open(&config, Arc::new(Connector::default())).await?;
                 let failures: Vec<_> = engine
@@ -168,19 +164,34 @@ impl Server {
                 let cursor = self.cursor(r.u32()?)?;
                 let sql = r.str()?;
                 let max_rows = r.u32()?;
+                let only_queries = r.u8()? != 0;
                 let count = r.u32()?;
                 let params = (0..count).map(|_| r.param()).collect::<Result<Vec<_>, _>>()?;
                 let engine = self.engine().await?;
                 let max_rows = (max_rows > 0).then_some(max_rows as usize);
-                let stream = cursor.or_cancel(engine.query(&sql, params, max_rows)).await?;
-                let schema = stream.schema();
-                let types: Vec<ColType> = schema.fields().iter().map(|f| ColType::from_arrow(f.data_type())).collect();
-                put_u32(&mut out, types.len() as u32);
-                for (field, ty) in schema.fields().iter().zip(&types) {
-                    put_str(&mut out, field.name());
-                    put_type(&mut out, *ty);
+                let work = async {
+                    match only_queries {
+                        true => engine.query(&sql, params, max_rows).await.map(Outcome::Rows),
+                        false => engine.run(&sql, params, max_rows).await,
+                    }
+                };
+                match cursor.or_cancel(work).await? {
+                    Outcome::Changed(count) => {
+                        out.push(1);
+                        out.extend((count as i64).to_be_bytes());
+                    }
+                    Outcome::Rows(stream) => {
+                        out.push(0);
+                        let schema = stream.schema();
+                        let types: Vec<ColType> = schema.fields().iter().map(|f| ColType::from_arrow(f.data_type())).collect();
+                        put_u32(&mut out, types.len() as u32);
+                        for (field, ty) in schema.fields().iter().zip(&types) {
+                            put_str(&mut out, field.name());
+                            put_type(&mut out, *ty);
+                        }
+                        *cursor.stream.lock().await = Some(Running { stream, types, pending: None });
+                    }
                 }
-                *cursor.stream.lock().await = Some(Running { stream, types, pending: None });
             }
             op::FETCH => {
                 let cursor = self.cursor(r.u32()?)?;
@@ -236,6 +247,14 @@ impl Server {
                 let (catalog, schema) = (r.option()?, r.option()?);
                 self.engine().await?.set_default(catalog, schema);
             }
+            op::PUT_SOURCE => {
+                let name = r.str()?;
+                let mut config = Config::from_pairs(&r.pairs()?)?;
+                let settings = config.sources.remove(&name).ok_or("the options are of another source")?;
+                self.engine().await?.put_source(&name, settings).await?;
+            }
+            op::REMOVE_SOURCE => out.push(self.engine().await?.remove_source(&r.str()?) as u8),
+            op::REFRESH => self.engine().await?.refresh(&r.str()?).await?,
             _ => return Err(format!("unknown operation {operation}")),
         }
         Ok(out)
@@ -256,6 +275,7 @@ fn metadata(engine: &Engine, out: &mut Vec<u8>) {
         put_str(out, &m.name);
         put_str(out, &m.source.as_ref().map_or(String::new(), |s| s.product()));
         put_str(out, &m.default_schema());
+        out.push(m.writable as u8);
         let tables = m.tables.as_deref().unwrap_or_default();
         put_u32(out, tables.len() as u32);
         for t in tables {
@@ -307,6 +327,10 @@ impl Reader<'_> {
         } else {
             self.str().map(Some)
         }
+    }
+    fn pairs(&mut self) -> Result<Vec<(String, String)>, String> {
+        let count = self.u32()?;
+        (0..count).map(|_| Ok((self.str()?, self.str()?))).collect()
     }
     fn param(&mut self) -> Result<ScalarValue, String> {
         Ok(match self.u8()? {

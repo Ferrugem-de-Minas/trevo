@@ -37,6 +37,8 @@ final class Query {
     private final TreeMap<Integer, Object> values = new TreeMap<>();
     private final Statement proxy;
     private Results results;
+    /** How many rows the last statement changed, or -1 if it gave rows. */
+    private long updated = -1;
     private volatile int cursor;
     private volatile boolean closed;
     private boolean closeOnCompletion;
@@ -103,7 +105,8 @@ final class Query {
         session.check();
     }
 
-    private Results run(String sql) throws SQLException {
+    /** Leaves the answer in `results` or in `updated`. */
+    private void run(String sql, boolean onlyQueries) throws SQLException {
         check();
         finish();
         List<Object> bound = new ArrayList<>();
@@ -119,13 +122,18 @@ final class Query {
                 out.writeInt(id);
                 Wire.put(out, sql);
                 out.writeInt(maxRows);
+                out.writeBoolean(onlyQueries || session.onlyQueries());
                 out.writeInt(bound.size());
                 for (Object value : bound) writeParameter(out, value);
             }));
+            if (in.readUnsignedByte() == 1) {
+                updated = in.readLong();
+                session.changed();
+                return;
+            }
             Column[] columns = new Column[in.readInt()];
             for (int i = 0; i < columns.length; i++) columns[i] = Column.read(in);
             results = new Results(this, columns, () -> fetch(id, columns));
-            return results;
         } catch (IOException e) {
             throw Wire.broken(e);
         } catch (SQLException e) {
@@ -238,16 +246,39 @@ final class Query {
     }
 
     public boolean execute() throws SQLException {
-        run(sql());
-        return true;
+        return execute(sql());
     }
 
     public ResultSet executeQuery() throws SQLException {
-        return run(sql()).resultSet;
+        return executeQuery(sql());
     }
 
     public int executeUpdate() throws SQLException {
-        throw readOnly();
+        return executeUpdate(sql());
+    }
+
+    public long executeLargeUpdate() throws SQLException {
+        return executeLargeUpdate(sql());
+    }
+
+    public java.sql.ParameterMetaData getParameterMetaData() {
+        return Shim.lenient(java.sql.ParameterMetaData.class, new Parameters(parameters));
+    }
+
+    /** Trevo only knows how many there are: the type is the one of the value. */
+    static final class Parameters {
+        private final int count;
+
+        Parameters(int count) {
+            this.count = count;
+        }
+
+        public int getParameterCount() { return count; }
+        public int getParameterType(int i) { return java.sql.Types.VARCHAR; }
+        public String getParameterTypeName(int i) { return "text"; }
+        public String getParameterClassName(int i) { return "java.lang.Object"; }
+        public int getParameterMode(int i) { return java.sql.ParameterMetaData.parameterModeIn; }
+        public int isNullable(int i) { return java.sql.ParameterMetaData.parameterNullableUnknown; }
     }
 
     public ResultSetMetaData getMetaData() throws SQLException {
@@ -275,27 +306,108 @@ final class Query {
     public void setDate(int i, Date v) throws SQLException { set(i, v); }
     public void setTime(int i, Time v) throws SQLException { set(i, v); }
     public void setTimestamp(int i, Timestamp v) throws SQLException { set(i, v); }
-    public void setObject(int i, Object v) throws SQLException { set(i, v); }
-    public void setObject(int i, Object v, int type) throws SQLException { set(i, v); }
-    public void setObject(int i, Object v, int type, int scale) throws SQLException { set(i, v); }
+    public void setBlob(int i, java.sql.Blob v) throws SQLException { set(i, v == null ? null : v.getBytes(1, (int) v.length())); }
+    public void setClob(int i, java.sql.Clob v) throws SQLException { set(i, v == null ? null : v.getSubString(1, (int) v.length())); }
+    public void setNClob(int i, java.sql.NClob v) throws SQLException { setClob(i, v); }
+    public void setBlob(int i, java.io.InputStream v) throws SQLException { set(i, Lob.read(v, Long.MAX_VALUE)); }
+    public void setBlob(int i, java.io.InputStream v, long length) throws SQLException { set(i, Lob.read(v, length)); }
+    public void setBinaryStream(int i, java.io.InputStream v) throws SQLException { set(i, Lob.read(v, Long.MAX_VALUE)); }
+    public void setBinaryStream(int i, java.io.InputStream v, int length) throws SQLException { set(i, Lob.read(v, length)); }
+    public void setBinaryStream(int i, java.io.InputStream v, long length) throws SQLException { set(i, Lob.read(v, length)); }
+    public void setClob(int i, java.io.Reader v) throws SQLException { set(i, Lob.read(v, Long.MAX_VALUE)); }
+    public void setClob(int i, java.io.Reader v, long length) throws SQLException { set(i, Lob.read(v, length)); }
+    public void setCharacterStream(int i, java.io.Reader v) throws SQLException { set(i, Lob.read(v, Long.MAX_VALUE)); }
+    public void setCharacterStream(int i, java.io.Reader v, int length) throws SQLException { set(i, Lob.read(v, length)); }
+    public void setCharacterStream(int i, java.io.Reader v, long length) throws SQLException { set(i, Lob.read(v, length)); }
+    public void setObject(int i, Object v) throws SQLException {
+        if (v instanceof java.sql.Blob) setBlob(i, (java.sql.Blob) v);
+        else if (v instanceof java.sql.Clob) setClob(i, (java.sql.Clob) v);
+        else set(i, v);
+    }
+    public void setObject(int i, Object v, int type) throws SQLException { setObject(i, v); }
+    public void setObject(int i, Object v, int type, int scale) throws SQLException { setObject(i, v); }
 
     // Statement
 
     public boolean execute(String sql) throws SQLException {
-        run(sql);
-        return true;
+        run(sql, false);
+        return results != null;
     }
 
     public ResultSet executeQuery(String sql) throws SQLException {
-        return run(sql).resultSet;
+        run(sql, true);
+        return results.resultSet;
     }
 
     public int executeUpdate(String sql) throws SQLException {
-        throw readOnly();
+        return small(executeLargeUpdate(sql));
     }
 
-    private static SQLException readOnly() {
-        return new SQLFeatureNotSupportedException("Trevo only reads: change the data in its own database");
+    public long executeLargeUpdate(String sql) throws SQLException {
+        run(sql, false);
+        if (results == null) return updated;
+        finish();
+        throw new SQLException("This statement gives rows: use executeQuery");
+    }
+
+    private static int small(long count) {
+        return (int) Math.min(count, Integer.MAX_VALUE);
+    }
+
+    // Trevo has no generated keys to give, and getGeneratedKeys answers that with no rows.
+    public boolean execute(String sql, int keys) throws SQLException { return execute(sql); }
+    public int executeUpdate(String sql, int keys) throws SQLException { return executeUpdate(sql); }
+
+    /** What a batch runs: an SQL text, or the values of the parameters. */
+    private final List<Object> batch = new ArrayList<>();
+
+    public void addBatch(String sql) throws SQLException {
+        check();
+        batch.add(sql);
+    }
+
+    public void addBatch() throws SQLException {
+        check();
+        sql();
+        batch.add(new TreeMap<>(values));
+    }
+
+    public void clearBatch() {
+        batch.clear();
+    }
+
+    public int[] executeBatch() throws SQLException {
+        return java.util.Arrays.stream(executeLargeBatch()).mapToInt(Query::small).toArray();
+    }
+
+    /** One statement at a time, each saved by itself. Stops at the first that fails. */
+    public long[] executeLargeBatch() throws SQLException {
+        check();
+        List<Object> work = new ArrayList<>(batch);
+        batch.clear();
+        long[] counts = new long[work.size()];
+        TreeMap<Integer, Object> before = new TreeMap<>(values);
+        try {
+            for (int i = 0; i < counts.length; i++) {
+                try {
+                    if (work.get(i) instanceof String) {
+                        counts[i] = executeLargeUpdate((String) work.get(i));
+                    } else {
+                        values.clear();
+                        ((TreeMap<?, ?>) work.get(i)).forEach((k, v) -> values.put((Integer) k, v));
+                        counts[i] = executeLargeUpdate();
+                    }
+                } catch (SQLException e) {
+                    throw new java.sql.BatchUpdateException(
+                            "Statement " + (i + 1) + " of the batch failed, and the ones before it are saved: " + e.getMessage(),
+                            e.getSQLState(), e.getErrorCode(), java.util.Arrays.copyOf(counts, i), e);
+                }
+            }
+        } finally {
+            values.clear();
+            values.putAll(before);
+        }
+        return counts;
     }
 
     public ResultSet getResultSet() throws SQLException {
@@ -304,12 +416,12 @@ final class Query {
     }
 
     public int getUpdateCount() throws SQLException {
-        check();
-        return -1;
+        return small(getLargeUpdateCount());
     }
 
     public long getLargeUpdateCount() throws SQLException {
-        return getUpdateCount();
+        check();
+        return updated;
     }
 
     public boolean getMoreResults() throws SQLException {
@@ -403,7 +515,7 @@ final class Query {
     public void clearWarnings() {}
 
     public Connection getConnection() {
-        return session.connection;
+        return session.shown;
     }
 
     /** Called from another thread while this one waits. */
@@ -429,6 +541,7 @@ final class Query {
     private void finish() {
         int id = cursor;
         cursor = 0;
+        updated = -1;
         Results current = results;
         results = null;
         if (current != null) current.closed = true;

@@ -19,9 +19,11 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
-/** java.sql.Connection. Everything is read-only, so transactions are accepted and mean nothing. */
+/** java.sql.Connection. Each statement is saved by itself: no transaction covers several databases. */
 final class Session {
-    final Connection connection = Shim.of(Connection.class, this);
+    final TrevoConnection connection = Shim.of(TrevoConnection.class, this);
+    /** What the program sees as the connection: a pool puts its own in front. */
+    volatile Connection shown = connection;
     final String url;
     final Wire wire;
     private final Set<Query> open = ConcurrentHashMap.newKeySet();
@@ -29,6 +31,9 @@ final class Session {
     private SQLWarning warnings;
     private volatile boolean closed;
     private boolean autoCommit = true;
+    private boolean readOnly;
+    /** Changes since the program last said commit, which it may still believe it can undo. */
+    private volatile boolean changed;
     private String catalog = "";
     private String schema = "";
     private Catalog metadata;
@@ -36,38 +41,28 @@ final class Session {
     Session(String url, Properties info) throws SQLException {
         this.url = url;
         String path = url.substring(TrevoDriver.PREFIX.length()).trim();
-        Map<String, String> sources = new TreeMap<>();
+        Map<String, String> pairs = new TreeMap<>();
+        boolean sources = false;
         for (String key : info.stringPropertyNames()) {
-            if (key.startsWith("source.")) sources.put(key.substring("source.".length()), info.getProperty(key));
+            boolean source = key.startsWith("source.");
+            sources |= source;
+            if (source || key.startsWith("function.") || TrevoDriver.OPTIONS.containsKey(key)) pairs.put(key, info.getProperty(key));
         }
-        if (path.isEmpty() == sources.isEmpty()) {
+        pairs.remove("engine");
+        if (path.isEmpty() != sources) {
             throw new SQLNonTransientConnectionException(
                     path.isEmpty()
                             ? "No database configured: use jdbc:trevo:/path/to/trevo.toml or properties such as source.sales = postgres://..."
                             : "Use either a file in the URL or source.* properties, not both",
                     "08001");
         }
-        int memory;
-        try {
-            memory = Integer.parseUnsignedInt(info.getProperty("memory_limit_mb", "0").trim());
-        } catch (NumberFormatException e) {
-            throw new SQLNonTransientConnectionException("memory_limit_mb must be a number", "08001");
-        }
         String engine = info.getProperty("engine", "").trim();
         wire = new Wire(engine.isEmpty() ? null : engine);
         try {
             DataInputStream in = wire.call(Wire.OPEN, out -> {
                 out.writeByte(path.isEmpty() ? 1 : 0);
-                if (path.isEmpty()) {
-                    out.writeInt(memory);
-                    out.writeInt(sources.size());
-                    for (Map.Entry<String, String> source : sources.entrySet()) {
-                        Wire.put(out, source.getKey());
-                        Wire.put(out, source.getValue());
-                    }
-                } else {
-                    Wire.put(out, path);
-                }
+                if (path.isEmpty()) Wire.put(out, pairs);
+                else Wire.put(out, path);
             });
             for (int n = in.readInt(); n > 0; n--) {
                 SQLWarning warning = new SQLWarning("Source unavailable: " + Wire.text(in));
@@ -174,6 +169,7 @@ final class Session {
     public void setAutoCommit(boolean value) throws SQLException {
         check();
         autoCommit = value;
+        changed = false;
     }
 
     public boolean getAutoCommit() throws SQLException {
@@ -183,19 +179,95 @@ final class Session {
 
     public void commit() throws SQLException {
         check();
+        changed = false;
     }
 
     public void rollback() throws SQLException {
         check();
+        if (!changed) return;
+        changed = false;
+        throw new SQLException("There is nothing to undo: Trevo saves each statement as soon as it runs, and the last changes are already in the databases");
     }
 
     public void setReadOnly(boolean value) throws SQLException {
         check();
+        readOnly = value;
     }
 
     public boolean isReadOnly() throws SQLException {
+        return readOnly || !writable();
+    }
+
+    /** Whether some source accepts changes. */
+    boolean writable() throws SQLException {
+        for (Catalog.Source source : metadata().sources) if (source.writable) return true;
+        return false;
+    }
+
+    boolean onlyQueries() {
+        return readOnly;
+    }
+
+    /** After a change, which may have created or dropped tables. */
+    synchronized void changed() {
+        metadata = null;
+        changed = !autoCommit;
+    }
+
+    // TrevoConnection
+
+    public void putSource(String name, Map<String, String> options) throws SQLException {
         check();
-        return true;
+        Map<String, String> pairs = new TreeMap<>();
+        options.forEach((key, value) -> pairs.put("source." + name + "." + key, value));
+        wire.call(Wire.PUT_SOURCE, out -> {
+            Wire.put(out, name);
+            Wire.put(out, pairs);
+        });
+        forgetMetadata();
+    }
+
+    public void putSource(String name, String url) throws SQLException {
+        putSource(name, Map.of("url", url));
+    }
+
+    public boolean removeSource(String name) throws SQLException {
+        check();
+        try {
+            return wire.call(Wire.REMOVE_SOURCE, out -> Wire.put(out, name)).readBoolean();
+        } catch (IOException e) {
+            throw Wire.broken(e);
+        } finally {
+            forgetMetadata();
+        }
+    }
+
+    public void refresh(String name) throws SQLException {
+        check();
+        try {
+            wire.call(Wire.REFRESH, out -> Wire.put(out, name));
+        } finally {
+            forgetMetadata();
+        }
+    }
+
+    private synchronized void forgetMetadata() {
+        metadata = null;
+    }
+
+    public java.sql.Blob createBlob() { return Lob.blob(new byte[0]); }
+    public java.sql.Clob createClob() { return Lob.clob(""); }
+    public java.sql.NClob createNClob() { return Lob.clob(""); }
+
+    /** As it was when it opened, for the next user of a pool. */
+    void reset() throws SQLException {
+        new ArrayList<>(open).forEach(Query::close);
+        setAutoCommit(true);
+        readOnly = false;
+        if (!catalog.isEmpty() || !schema.isEmpty()) {
+            change("", "");
+            catalog = schema = "";
+        }
     }
 
     public void setTransactionIsolation(int level) throws SQLException {

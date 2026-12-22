@@ -38,7 +38,7 @@ pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<
             // For Oracle '' is NULL, and some databases stop at a NUL.
             // And some, among the unknown ones, give a meaning to the backslash.
             let odd = v.contains('\0') || (matches!(dialect, Unknown(_)) && v.contains('\\'));
-            (!odd && !(dialect == Oracle && v.is_empty())).then(|| dialect.string(v))
+            (!(odd || dialect == Oracle && v.is_empty())).then(|| dialect.string(v))
         }
         _ => None,
     }
