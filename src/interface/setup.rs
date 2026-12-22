@@ -9,7 +9,7 @@ use crate::application::engine::Engine;
 use crate::infrastructure::{config::Config, secrets, sources::Connector};
 
 /// Name, how the URL starts, usual port.
-const KINDS: [(&str, &str, &str); 9] = [
+const KINDS: [(&str, &str, &str); 11] = [
     ("PostgreSQL", "postgres", "5432"),
     ("MySQL", "mysql", "3306"),
     ("MariaDB", "mariadb", "3306"),
@@ -18,6 +18,8 @@ const KINDS: [(&str, &str, &str); 9] = [
     ("Splunk", "splunk", "8089"),
     ("ServiceNow", "servicenow", "443"),
     ("SQLite", "sqlite", ""),
+    ("CSV or Excel files", "file", ""),
+    ("another one, through its ODBC driver", "odbc", ""),
     ("another one, through its JDBC driver", "jdbc", ""),
 ];
 
@@ -63,6 +65,14 @@ fn section() -> Result<(String, String), String> {
     let mut user = String::new();
     match scheme {
         "sqlite" => lines.push(format!("url = {}", quoted(&format!("sqlite:{}", ask("Path of the file", "")?)))),
+        "file" => {
+            lines.push(format!("url = {}", quoted(&format!("file:{}", ask("Path of the file, or of a folder with them", "")?))))
+        }
+        "odbc" => {
+            let text = ask("Connection string, such as DSN=name or Driver={...};Server=...", "")?;
+            lines.push(format!("url = {}", quoted(&format!("odbc:{text}"))));
+            user = ask("User", "")?;
+        }
         "jdbc" => {
             lines.push(format!("url = {}", quoted(&ask("JDBC URL", "")?)));
             lines.push(format!("driver = {}", quoted(&ask("Path of the JAR of the driver", "")?)));
@@ -84,7 +94,7 @@ fn section() -> Result<(String, String), String> {
         lines.push(format!("user = {}", quoted(&user)));
         lines.push(format!("password = {}", quoted(&secrets::hide(&password("Password (it is saved encrypted)")?)?)));
     }
-    if !matches!(scheme, "mongodb" | "splunk" | "servicenow") && yes("Allow INSERT, UPDATE and DELETE in it?")? {
+    if !matches!(scheme, "mongodb" | "splunk" | "servicenow" | "file") && yes("Allow INSERT, UPDATE and DELETE in it?")? {
         lines.push("writable = true".into());
     }
     Ok((name, lines.join("\n") + "\n"))

@@ -304,7 +304,8 @@ impl Source {
         }
         let reveal = |text: &str| secrets::reveal(&expand(text, env, false)?);
         let (user, password) = (reveal(&self.user)?, reveal(&self.password)?);
-        let mut url = expand(&self.url, env, !jdbc)?;
+        let odbc = self.url.starts_with("odbc:");
+        let mut url = expand(&self.url, env, !jdbc && !odbc)?;
         let mut properties = BTreeMap::new();
         for (name, value) in &self.properties {
             properties.insert(name.clone(), reveal(value)?);
@@ -313,6 +314,14 @@ impl Source {
             for (name, value) in [("user", user), ("password", password)] {
                 if !value.is_empty() {
                     properties.insert(name.into(), value);
+                }
+            }
+        } else if odbc {
+            for (name, value) in [("UID", user), ("PWD", password)] {
+                if !value.is_empty() {
+                    let safe = !value.contains([';', '{', '}', '=', ' ']);
+                    let value = if safe { value } else { format!("{{{}}}", value.replace('}', "}}")) };
+                    url = format!("{};{name}={value}", url.trim_end_matches(';'));
                 }
             }
         } else if !user.is_empty() || !password.is_empty() {

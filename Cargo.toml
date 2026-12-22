@@ -26,6 +26,10 @@ ring = "0.17"
 rpassword = "7"
 base64 = "0.23"
 tempfile = "3"
+csv = "1"
+calamine = "0.40"
+encoding_rs = "0.8"
+libloading = "0.9"
 
 # The disk of a laptop is not infinite: DataFusion with debug info takes many GB.
 [profile.dev]

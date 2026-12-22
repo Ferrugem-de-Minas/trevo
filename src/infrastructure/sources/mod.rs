@@ -1,9 +1,12 @@
 //! One adapter per kind of database, all behind the `Source` port.
 
 mod clickhouse;
+mod files;
+mod foreign;
 mod jdbc;
 mod mongo;
 mod mysql;
+mod odbc;
 mod postgres;
 mod remembered;
 mod servicenow;
@@ -42,11 +45,13 @@ impl Connect for Connector {
             "mongodb" | "mongodb+srv" => Arc::new(mongo::Mongo::new(url)?),
             "splunk" => Arc::new(splunk::Splunk::new(url)?),
             "servicenow" => Arc::new(servicenow::ServiceNow::new(url)?),
+            "file" => Arc::new(files::Files::new(url)?),
+            "odbc" => Arc::new(odbc::Odbc::new(url)),
             "jdbc" => Arc::new(jdbc::Jdbc::new(settings, self.bridge.clone())),
             // The URL may hold a password, so it never goes into a message.
             _ => return Err(
                 "unknown kind of database: the URL must start with postgres://, mysql://, sqlite:, clickhouse://, mongodb://, \
-                    splunk://, servicenow:// or jdbc:"
+                    splunk://, servicenow://, file:, odbc: or jdbc:"
                     .into(),
             ),
         };
