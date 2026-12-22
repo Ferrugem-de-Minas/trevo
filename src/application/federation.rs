@@ -85,7 +85,7 @@ impl Query {
 
     /// `Column` -> the way to write it.
     fn sql(&self, i: usize) -> String {
-        self.dialect().quote(&self.columns[i].name)
+        self.columns[i].quoted(self.dialect())
     }
 
     /// Ready to be read from. The names don't repeat those of the inner queries,
@@ -98,7 +98,7 @@ impl Query {
         for (i, (sql, column)) in select.into_iter().enumerate() {
             let name = format!("q{depth}_{i}");
             list.push(format!("{sql} AS {}", q.quote(&name)));
-            columns.push(Column { name, ..column });
+            columns.push(Column { name, real: None, ..column });
         }
         let list = if list.is_empty() { "1 AS trevo_one".into() } else { list.join(", ") };
         let conditions = match self.conditions.is_empty() {
@@ -281,7 +281,7 @@ fn function(expr: &Expr, schema: &DFSchema, input: &Query, output: &DataType) ->
         return None;
     }
     let q = input.dialect();
-    let column = |map: Mapping| Column { name: String::new(), native: String::new(), nullable: true, pk: None, map };
+    let column = |map: Mapping| Column { name: String::new(), real: None, native: String::new(), nullable: true, pk: None, map };
     let ty = ColType::from_arrow(output);
     let [arg] = &params.args[..] else { return None };
     if func.name() == "count" {

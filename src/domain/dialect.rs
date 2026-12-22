@@ -12,15 +12,16 @@ pub enum Dialect {
     SqlServer,
     /// Db2, H2, HSQLDB, Derby and others that follow the standard closely.
     Ansi,
-    /// A database Trevo knows nothing about, reached through its JDBC driver.
-    Unknown,
+    /// A database Trevo knows nothing about except what it uses to quote names,
+    /// reached through its JDBC driver.
+    Unknown(char),
     /// Not SQL: MongoDB, Splunk, ServiceNow. Their connectors translate filters themselves.
     Documents,
 }
 
 impl Dialect {
     /// The dialect for the name a JDBC driver gives, or that the user wrote.
-    pub fn from_product(name: &str) -> Dialect {
+    pub fn from_product(name: &str, quote: char) -> Dialect {
         let name = name.to_lowercase();
         let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
         if has(&["oracle"]) {
@@ -30,7 +31,7 @@ impl Dialect {
         } else if name.starts_with("ansi") || name.starts_with("db2") || has(&["h2", "hsql", "derby"]) {
             Dialect::Ansi
         } else {
-            Dialect::Unknown
+            Dialect::Unknown(quote)
         }
     }
 
@@ -38,6 +39,7 @@ impl Dialect {
         match self {
             Dialect::Mysql => format!("`{}`", ident.replace('`', "``")),
             Dialect::Clickhouse => format!("`{}`", ident.replace('\\', "\\\\").replace('`', "\\`")),
+            Dialect::Unknown(q) if q != '"' => format!("{q}{}{q}", ident.replace(q, &format!("{q}{q}"))),
             _ => format!("\"{}\"", ident.replace('"', "\"\"")),
         }
     }
@@ -68,7 +70,7 @@ impl Dialect {
             Dialect::SqlServer => (format!("TOP ({n}) "), String::new()),
             Dialect::Oracle | Dialect::Ansi => (String::new(), format!(" FETCH FIRST {n} ROWS ONLY")),
             // The driver is told to stop instead.
-            Dialect::Unknown | Dialect::Documents => Default::default(),
+            Dialect::Unknown(_) | Dialect::Documents => Default::default(),
             _ => (String::new(), format!(" LIMIT {n}")),
         }
     }
@@ -118,7 +120,7 @@ impl Dialect {
     }
 
     pub fn many_rows_per_insert(self) -> bool {
-        !matches!(self, Dialect::Oracle | Dialect::Unknown)
+        !matches!(self, Dialect::Oracle | Dialect::Unknown(_))
     }
 
     pub fn delete(self, table: &str, condition: &str) -> String {
@@ -146,7 +148,7 @@ impl Dialect {
     /// Whether joins and aggregations may run there. SQLite is out because it can
     /// add up a text as zero without complaining.
     pub fn runs_whole_queries(self) -> bool {
-        !matches!(self, Dialect::Sqlite | Dialect::Unknown | Dialect::Documents)
+        !matches!(self, Dialect::Sqlite | Dialect::Unknown(_) | Dialect::Documents)
     }
 }
 
@@ -156,9 +158,9 @@ mod tests {
 
     #[test]
     fn products() {
-        assert_eq!(Dialect::from_product("Microsoft SQL Server"), Dialect::SqlServer);
-        assert_eq!(Dialect::from_product("DB2/LINUXX8664"), Dialect::Ansi);
-        assert_eq!(Dialect::from_product("Teradata"), Dialect::Unknown);
+        assert_eq!(Dialect::from_product("Microsoft SQL Server", '['), Dialect::SqlServer);
+        assert_eq!(Dialect::from_product("DB2/LINUXX8664", '"'), Dialect::Ansi);
+        assert_eq!(Dialect::from_product("Teradata", '"'), Dialect::Unknown('"'));
     }
 
     #[test]

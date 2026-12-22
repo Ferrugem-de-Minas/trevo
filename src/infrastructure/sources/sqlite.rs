@@ -18,7 +18,13 @@ const Q: Dialect = Dialect::Sqlite;
 impl Sqlite {
     pub fn new(url: &str) -> Result<Self, String> {
         let options = SqliteConnectOptions::from_str(url).map_err(sql_error)?;
-        Ok(Self { options: options.read_only(true).create_if_missing(false).pragma("query_only", "on") })
+        Ok(Self {
+            options: options
+                .busy_timeout(Duration::from_secs(30))
+                .read_only(true)
+                .create_if_missing(false)
+                .pragma("query_only", "on"),
+        })
     }
 
     async fn connect(&self) -> Result<SqliteConnection, String> {
@@ -93,7 +99,7 @@ fn column(name: String, native: String, nullable: bool, pk: Option<u16>) -> Colu
     } else {
         Mapping::opaque(ColType::Text, text)
     };
-    Column { name, native, nullable, pk, map }
+    Column { name, real: None, native, nullable, pk, map }
 }
 
 const TABLES: &str = "

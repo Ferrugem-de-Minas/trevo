@@ -1,46 +1,60 @@
 //! A session: the connected sources and the queries over them.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::ScalarValue;
 use datafusion::error::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use datafusion::sql::parser::Statement;
+use futures::StreamExt;
 
-use super::catalog::{Catalog, Member, Members, RemoteFunction};
+use super::cache::{self, Cache, Kept};
+use super::catalog::{Catalogs, Member, Members, RemoteFunction, HOME};
 use super::federation::RunAtSource;
-use super::ports::{Connect, Settings, Source};
+use super::functions::Functions;
+use super::ports::{Connect, Settings, Source, SourceSettings};
 use super::writes;
-
-/// The catalog where `source.table` is looked up.
-pub const HOME: &str = "trevo";
 
 pub struct Engine {
     ctx: SessionContext,
-    pub members: Members,
+    /// The same, for queries whose joins don't fit in memory.
+    spilling: SessionContext,
+    pub members: Arc<Members>,
+    connector: Arc<dyn Connect>,
+    settings: Mutex<BTreeMap<String, SourceSettings>>,
+    functions: Functions,
+    cache: Option<Cache>,
+}
+
+async fn load(name: &str, settings: &SourceSettings, connector: &dyn Connect) -> Arc<Member> {
+    match connector.connect(settings) {
+        Ok(source) => read(name, settings, source).await,
+        Err(e) => Arc::new(Member { name: name.into(), source: None, writable: settings.writable, tables: Err(e) }),
+    }
+}
+
+async fn read(name: &str, settings: &SourceSettings, source: Arc<dyn Source>) -> Arc<Member> {
+    let tables = source.tables().await;
+    let tables = tables.map(|t| t.into_iter().filter(|t| settings.shows(t)).map(Arc::new).collect());
+    Arc::new(Member { name: name.into(), source: Some(source), writable: settings.writable, tables })
 }
 
 impl Engine {
     /// Connects to every source at the same time. One that fails doesn't stop the others.
-    pub async fn open(config: &Settings, connector: &dyn Connect) -> Result<Self, String> {
-        let loading = config.sources.iter().map(|(name, settings)| async move {
-            let opened = connector.connect(settings);
-            let (source, tables) = match opened {
-                Err(e) => (None, Err(e)),
-                Ok(source) => {
-                    let source: Arc<dyn Source> = source;
-                    let tables = source.tables().await;
-                    let tables = tables.map(|t| t.into_iter().filter(|t| settings.shows(t)).map(Arc::new).collect());
-                    (Some(source), tables)
-                }
-            };
-            (name.clone(), Arc::new(Member { name: name.clone(), source, writable: settings.writable, tables }))
-        });
-        let members: Members = Arc::new(futures::future::join_all(loading).await.into_iter().collect::<BTreeMap<_, _>>());
+    pub async fn open(config: &Settings, connector: Arc<dyn Connect>) -> Result<Self, String> {
+        let functions = Functions::new(&config.functions)?;
+        let members = Arc::new(Members::default());
+        let loading = config.sources.iter().map(|(name, settings)| load(name, settings, connector.as_ref()));
+        for member in futures::future::join_all(loading).await {
+            members.put(member);
+        }
 
         let mut session = SessionConfig::new()
             .with_information_schema(true)
@@ -57,27 +71,84 @@ impl Engine {
             .with_memory_limit(config.memory_limit_mb.saturating_mul(1024 * 1024), 1.0)
             .build_arc()
             .map_err(message)?;
-        let state = SessionStateBuilder::new().with_config(session).with_runtime_env(runtime).with_default_features();
+        let state = SessionStateBuilder::new()
+            .with_config(session)
+            .with_runtime_env(runtime)
+            .with_catalog_list(Arc::new(Catalogs(members.clone())))
+            .with_default_features();
         let state = if config.run_at_source { state.with_optimizer_rule(Arc::new(RunAtSource)) } else { state };
         let ctx = SessionContext::new_with_state(state.build());
-        ctx.register_catalog(HOME, Arc::new(Catalog { member: None, members: members.clone() }));
-        for (name, member) in members.iter() {
-            ctx.register_catalog(name, Arc::new(Catalog { member: Some(member.clone()), members: members.clone() }));
-        }
         ctx.register_udtf("remote", Arc::new(RemoteFunction(members.clone())));
-        Ok(Self { ctx, members })
+        // Hash joins need one side in memory. Sort-merge joins are slower, but go to the disk.
+        let mut other = ctx.state();
+        let options = other.config_mut().options_mut();
+        options.optimizer.prefer_hash_join = false;
+        options.optimizer.repartition_joins = true;
+        // Two is the least that allows them, and leaves more memory for each sort.
+        options.execution.target_partitions = 2;
+        options.execution.sort_spill_reservation_bytes =
+            options.execution.sort_spill_reservation_bytes.min(config.memory_limit_mb * 1024 * 1024 / 32);
+        Ok(Self {
+            spilling: SessionContext::new_with_state(other),
+            ctx,
+            members,
+            connector,
+            settings: Mutex::new(config.sources.clone()),
+            functions,
+            cache: Cache::new(config.cache),
+        })
+    }
+
+    /// Adds a source, or connects again to one that already exists.
+    pub async fn put_source(&self, name: &str, settings: SourceSettings) -> Result<(), String> {
+        let member = load(name, &settings, self.connector.as_ref()).await;
+        if let Err(e) = &member.tables {
+            return Err(format!("source {name}: {e}"));
+        }
+        self.settings.lock().unwrap().insert(name.into(), settings);
+        self.members.put(member);
+        self.forget();
+        Ok(())
+    }
+
+    pub fn remove_source(&self, name: &str) -> bool {
+        self.settings.lock().unwrap().remove(name);
+        self.forget();
+        self.members.remove(name)
+    }
+
+    /// Reads the tables of a source again.
+    pub async fn refresh(&self, name: &str) -> Result<(), String> {
+        let settings = self.settings.lock().unwrap().get(name).cloned();
+        let settings = settings.ok_or_else(|| format!("there is no source {name}; the sources are {}", self.members.names()))?;
+        let member = match self.members.get(name).and_then(|m| m.source.clone()) {
+            Some(source) => read(name, &settings, source).await,
+            None => load(name, &settings, self.connector.as_ref()).await,
+        };
+        let failure = member.tables.as_ref().err().map(|e| format!("source {name}: {e}"));
+        self.members.put(member);
+        self.forget();
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn forget(&self) {
+        if let Some(cache) = &self.cache {
+            cache.clear();
+        }
     }
 
     /// Where names without a source are looked up from now on.
     pub fn set_default(&self, catalog: Option<String>, schema: Option<String>) {
-        let state = self.ctx.state_ref();
-        let mut state = state.write();
-        let options = &mut state.config_mut().options_mut().catalog;
-        if let Some(catalog) = catalog {
-            options.default_catalog = if catalog.is_empty() { HOME.into() } else { catalog };
-        }
-        if let Some(schema) = schema {
-            options.default_schema = if schema.is_empty() { "public".into() } else { schema };
+        for ctx in [&self.ctx, &self.spilling] {
+            let state = ctx.state_ref();
+            let mut state = state.write();
+            let options = &mut state.config_mut().options_mut().catalog;
+            if let Some(catalog) = &catalog {
+                options.default_catalog = if catalog.is_empty() { HOME.into() } else { catalog.clone() };
+            }
+            if let Some(schema) = &schema {
+                options.default_schema = if schema.is_empty() { "public".into() } else { schema.clone() };
+            }
         }
     }
 
@@ -86,31 +157,102 @@ impl Engine {
         if let Some((name, native)) = execute_on(sql) {
             return self.execute_on(name, native).await.map(Outcome::Changed);
         }
-        let options =
-            SQLOptions::new().with_allow_ddl(false).with_allow_dml(true).with_allow_copy(false).with_allow_statements(false);
-        let run = async {
+        let mut statement = {
             let state = self.ctx.state();
             let dialect = state.config_options().sql_parser.dialect;
-            let mut statement = state.sql_to_statement(sql, &dialect)?;
-            let named = writes::named_columns(&statement)?;
-            writes::prepare(&mut statement);
-            let mut plan = state.statement_to_plan(statement).await?;
-            options.verify_plan(&plan)?;
-            if !params.is_empty() {
-                plan = plan.with_param_values(params)?;
-            }
-            if let LogicalPlan::Dml(dml) = &plan {
-                return Ok(Outcome::Changed(writes::write(&self.ctx, dml, named).await?));
-            }
-            // EXPLAIN can't be inside another plan, and is short anyway.
-            let explain = matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
-            let mut frame = self.ctx.execute_logical_plan(plan).await?;
-            if let Some(max) = max_rows.filter(|_| !explain) {
-                frame = frame.limit(0, Some(max))?;
-            }
-            Ok(Outcome::Rows(frame.execute_stream().await?))
+            state.sql_to_statement(sql, &dialect).map_err(message)?
         };
-        run.await.map_err(message)
+        self.functions.apply(&mut statement)?;
+        self.run_statement(sql, statement, params, max_rows).await.map_err(message)
+    }
+
+    async fn run_statement(
+        &self,
+        sql: &str,
+        mut statement: Statement,
+        params: Vec<ScalarValue>,
+        max_rows: Option<usize>,
+    ) -> Result<Outcome, DataFusionError> {
+        let options =
+            SQLOptions::new().with_allow_ddl(false).with_allow_dml(true).with_allow_copy(false).with_allow_statements(false);
+        let named = writes::named_columns(&statement)?;
+        writes::prepare(&mut statement);
+        let mut plan = self.ctx.state().statement_to_plan(statement).await?;
+        options.verify_plan(&plan)?;
+        let key = self.cache.as_ref().map(|_| {
+            let state = self.ctx.state();
+            let c = &state.config_options().catalog;
+            format!("{:?}", (&c.default_catalog, &c.default_schema, max_rows, &params, sql))
+        });
+        if !params.is_empty() {
+            plan = plan.with_param_values(params)?;
+        }
+        if let LogicalPlan::Dml(dml) = &plan {
+            let changed = writes::write(&self.ctx, dml, named).await;
+            self.forget();
+            return Ok(Outcome::Changed(changed?));
+        }
+        // EXPLAIN can't be inside another plan, and is short anyway.
+        let explain = matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_));
+        if let Some(max) = max_rows.filter(|_| !explain) {
+            plan = LogicalPlanBuilder::from(plan).limit(0, Some(max))?.build()?;
+        }
+        // What depends on the moment is never the same result.
+        let steady = !explain && !plan_is_volatile(&plan)?;
+        let Some((cache, key)) = self.cache.as_ref().zip(key).filter(|_| steady) else {
+            return self.start(plan).await.map(Outcome::Rows);
+        };
+        let generation = match cache.get(&key) {
+            Ok(kept) => {
+                let batches = futures::stream::iter(kept.batches.into_iter().map(Ok));
+                return Ok(Outcome::Rows(Box::pin(RecordBatchStreamAdapter::new(kept.schema, batches))));
+            }
+            Err(generation) => generation,
+        };
+        let mut rows = self.start(plan).await?;
+        let schema = rows.schema();
+        let mut batches = vec![];
+        let mut size = 0;
+        while let Some(batch) = rows.next().await {
+            let batch = batch?;
+            size += batch.get_array_memory_size();
+            batches.push(batch);
+            if size > cache::RESULT_BYTES {
+                let all = futures::stream::iter(batches.into_iter().map(Ok)).chain(rows);
+                return Ok(Outcome::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, all))));
+            }
+        }
+        cache.put(key, generation, Kept { schema: schema.clone(), batches: batches.clone() });
+        let all = futures::stream::iter(batches.into_iter().map(Ok));
+        Ok(Outcome::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, all))))
+    }
+
+    /// Starts a query. If the memory runs out before the first row, starts again
+    /// in the way that uses the disk.
+    async fn start(&self, plan: LogicalPlan) -> Result<SendableRecordBatchStream, DataFusionError> {
+        let joins = plan.exists(|p| Ok(matches!(p, LogicalPlan::Join(_))))?;
+        let rows = self.ctx.execute_logical_plan(plan.clone()).await?.execute_stream().await?;
+        if !joins {
+            return Ok(rows);
+        }
+        let (schema, spilling) = (rows.schema(), self.spilling.clone());
+        let attempt = async move {
+            let mut rows = rows;
+            let first = rows.next().await;
+            let rows: SendableRecordBatchStream = match first {
+                Some(Err(e)) if matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) => {
+                    drop(rows);
+                    spilling.execute_logical_plan(plan).await?.execute_stream().await?
+                }
+                first => {
+                    let schema = rows.schema();
+                    Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::iter(first).chain(rows)))
+                }
+            };
+            Ok::<_, DataFusionError>(rows)
+        };
+        let rows = futures::TryStreamExt::try_flatten(futures::stream::once(attempt));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
     }
 
     /// Runs a query, and only that.
@@ -128,8 +270,10 @@ impl Engine {
 
     /// Sends a statement to a source as it is, in the SQL of that database.
     pub async fn execute_on(&self, name: &str, sql: &str) -> Result<u64, String> {
-        let known = || self.members.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
-        let member = self.members.get(name).ok_or_else(|| format!("there is no source {name}; the sources are {}", known()))?;
+        let member = self
+            .members
+            .get(name)
+            .ok_or_else(|| format!("there is no source {name}; the sources are {}", self.members.names()))?;
         if !member.writable {
             return Err(format!("source {name} is read-only; to allow changes, set writable = true for it in the configuration"));
         }
@@ -140,8 +284,23 @@ impl Engine {
             writer.commit().await?;
             Ok(changed)
         };
-        run.await.map_err(|e: String| format!("source {name}: {e}"))
+        let changed = run.await.map_err(|e: String| format!("source {name}: {e}"))?;
+        // It may have created or changed tables.
+        self.refresh(name).await?;
+        Ok(changed)
     }
+}
+
+fn plan_is_volatile(plan: &LogicalPlan) -> Result<bool, DataFusionError> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|e| {
+            found |=
+                e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable)))?;
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    Ok(found)
 }
 
 /// What a statement gives back.

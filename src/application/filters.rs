@@ -66,11 +66,11 @@ impl Translator<'_> {
         if let Some(e) = e.downcast_ref::<IsNotNullExpr>() {
             let c = self.column(e.arg())?;
             let ok = self.trust == Trust::Sieve || c.map.null_filter;
-            return ok.then(|| format!("{} IS NOT NULL", self.dialect.quote(&c.name)));
+            return ok.then(|| format!("{} IS NOT NULL", c.quoted(self.dialect)));
         }
         if let Some(e) = e.downcast_ref::<IsNullExpr>() {
             let c = self.column(e.arg())?;
-            return c.map.null_filter.then(|| format!("{} IS NULL", self.dialect.quote(&c.name)));
+            return c.map.null_filter.then(|| format!("{} IS NULL", c.quoted(self.dialect)));
         }
         if let Some(e) = e.downcast_ref::<NotExpr>() {
             // The opposite of "maybe too many" is "maybe too few".
@@ -165,7 +165,7 @@ impl Translator<'_> {
         // The escape character is not the same everywhere.
         let plain = c.ty() == ColType::Text && !pattern.contains(['\\', '\0']);
         // SQLite would convert a number that is not text.
-        plain.then(|| format!("{} LIKE {}", self.dialect.quote(&c.name), self.dialect.string(pattern)))
+        plain.then(|| format!("{} LIKE {}", c.quoted(self.dialect), self.dialect.string(pattern)))
     }
 
     fn column(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
@@ -175,7 +175,7 @@ impl Translator<'_> {
     fn operand(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Operand> {
         use Dialect::*;
         if let Some(c) = self.column(expr) {
-            let quoted = self.dialect.quote(&c.name);
+            let quoted = c.quoted(self.dialect);
             let uuid = matches!(c.map.filter, Filter::Uuid(_));
             return match (&c.map.key, &c.map.filter, self.trust) {
                 (Some(key), _, Trust::Exact) => {
@@ -203,7 +203,7 @@ impl Translator<'_> {
             ("abs", [arg]) => {
                 let inner = self.operand(arg)?;
                 let number = matches!(inner.ty, ColType::Int32 | ColType::Int64 | ColType::Decimal(..));
-                (number && self.dialect != Unknown).then(|| Operand { sql: format!("abs({})", inner.sql), ..inner })
+                (number && !matches!(self.dialect, Unknown(_))).then(|| Operand { sql: format!("abs({})", inner.sql), ..inner })
             }
             ("character_length" | "length" | "char_length", [arg]) => {
                 let c = self
@@ -215,7 +215,7 @@ impl Translator<'_> {
                     Clickhouse => "lengthUTF8",
                     _ => return None,
                 };
-                let sql = format!("{function}({})", self.dialect.quote(&c.name));
+                let sql = format!("{function}({})", c.quoted(self.dialect));
                 (c.ty() == ColType::Text).then_some(Operand { sql, ty: ColType::Int32, uuid: false, exact: true, bytes: false })
             }
             ("date_part", [part, arg]) => {
@@ -296,7 +296,14 @@ mod tests {
     use datafusion::physical_expr::expressions::{binary, in_list, lit};
 
     fn col(name: &str, ty: ColType, filter: Filter) -> Column {
-        Column { name: name.into(), native: String::new(), nullable: true, pk: None, map: Mapping::new(ty, X, filter, None) }
+        Column {
+            name: name.into(),
+            real: None,
+            native: String::new(),
+            nullable: true,
+            pk: None,
+            map: Mapping::new(ty, X, filter, None),
+        }
     }
 
     fn setup() -> (Vec<Column>, Schema) {

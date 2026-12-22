@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::application::ports::{Settings, SourceSettings, DEFAULT_MEMORY_MB};
+use super::secrets;
+use crate::application::ports::{JdbcSettings, Settings, SourceSettings, DEFAULT_MEMORY_MB};
 
 /// The file as it is written.
 #[derive(Debug, Clone, Deserialize)]
@@ -19,6 +20,20 @@ pub struct Config {
     /// databases, more data over the network.
     #[serde(default = "yes")]
     pub run_at_source: bool,
+    /// For how many seconds a repeated query may get the same result without
+    /// asking the databases again. A write through Trevo forgets everything.
+    #[serde(default)]
+    pub cache_seconds: u64,
+    /// `margin = "($1 - $2) / $1"`
+    #[serde(default)]
+    pub functions: BTreeMap<String, String>,
+}
+
+impl Config {
+    /// Only sources; the rest as it is when the file says nothing.
+    pub fn of(sources: BTreeMap<String, Entry>) -> Self {
+        Self { sources, memory_limit_mb: DEFAULT_MEMORY_MB, run_at_source: true, cache_seconds: 0, functions: BTreeMap::new() }
+    }
 }
 
 /// `name = "url"`, or `name = { url = "...", ... }` when there is more to say.
@@ -36,6 +51,25 @@ pub struct Source {
     pub writable: bool,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// The JAR of a JDBC driver, or a list when it has several.
+    pub driver: Jars,
+    pub class: String,
+    pub properties: BTreeMap<String, String>,
+    pub user: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, expecting = "driver must be the path of a JAR, or a list of them")]
+pub enum Jars {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Default for Jars {
+    fn default() -> Self {
+        Jars::Many(vec![])
+    }
 }
 
 fn yes() -> bool {
@@ -64,11 +98,69 @@ impl Config {
                 Entry::Url(url) => Source { url, ..Default::default() },
                 Entry::Full(source) => source,
             };
-            let url = expand(&source.url, &env).map_err(|e| format!("source {name}: {e}"))?;
-            let Source { writable, include, exclude, .. } = source;
-            sources.insert(name, SourceSettings { url, writable, include, exclude });
+            sources.insert(name.clone(), source.settings(&env).map_err(|e| format!("source {name}: {e}"))?);
         }
-        Ok(Settings { sources, memory_limit_mb: self.memory_limit_mb, run_at_source: self.run_at_source })
+        Ok(Settings {
+            sources,
+            memory_limit_mb: self.memory_limit_mb,
+            run_at_source: self.run_at_source,
+            cache: std::time::Duration::from_secs(self.cache_seconds),
+            functions: self.functions,
+        })
+    }
+}
+
+impl Source {
+    fn settings(self, env: &impl Fn(&str) -> Option<String>) -> Result<SourceSettings, String> {
+        let jdbc = self.url.starts_with("jdbc:");
+        let driver = match self.driver {
+            Jars::One(path) => vec![path],
+            Jars::Many(paths) => paths,
+        };
+        if !jdbc && !(driver.is_empty() && self.class.is_empty() && self.properties.is_empty()) {
+            return Err("driver, class and properties are only for URLs that start with jdbc:".into());
+        }
+        let reveal = |text: &str| secrets::reveal(&expand(text, env, false)?);
+        let (user, password) = (reveal(&self.user)?, reveal(&self.password)?);
+        let mut url = expand(&self.url, env, !jdbc)?;
+        let mut properties = BTreeMap::new();
+        for (name, value) in &self.properties {
+            properties.insert(name.clone(), reveal(value)?);
+        }
+        if jdbc {
+            for (name, value) in [("user", user), ("password", password)] {
+                if !value.is_empty() {
+                    properties.insert(name.into(), value);
+                }
+            }
+        } else if !user.is_empty() || !password.is_empty() {
+            let mut parsed = url::Url::parse(&url).map_err(|e| format!("invalid connection URL: {e}"))?;
+            let mut set = Ok(());
+            if !user.is_empty() {
+                set = parsed.set_username(&user);
+            }
+            if !password.is_empty() {
+                set = set.and_then(|_| parsed.set_password(Some(&password)));
+            }
+            set.map_err(|_| "this kind of URL takes no user or password")?;
+            url = parsed.to_string();
+        }
+        Ok(SourceSettings {
+            url,
+            writable: self.writable,
+            include: self.include,
+            exclude: self.exclude,
+            jdbc: JdbcSettings { driver: driver.iter().map(|d| home(d)).collect(), class: self.class, properties },
+        })
+    }
+}
+
+/// `~/x` -> `/home/somebody/x`
+fn home(path: &str) -> String {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => path.to_string(),
     }
 }
 
@@ -87,7 +179,7 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn expand(text: &str, env: &impl Fn(&str) -> Option<String>) -> Result<String, String> {
+fn expand(text: &str, env: &impl Fn(&str) -> Option<String>, in_url: bool) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("${") {
@@ -97,6 +189,11 @@ fn expand(text: &str, env: &impl Fn(&str) -> Option<String>) -> Result<String, S
         let name = &after[..end];
         let value = env(name).ok_or_else(|| format!("the environment variable {name} is not set"))?;
         // The value goes into a URL, where a password with @ or / would break it.
+        if !in_url {
+            out.push_str(&value);
+            rest = &after[end + 1..];
+            continue;
+        }
         out.extend(percent_encoding::utf8_percent_encode(&value, percent_encoding::NON_ALPHANUMERIC));
         rest = &after[end + 1..];
     }
@@ -109,7 +206,7 @@ mod tests {
     use super::*;
 
     fn config(name: &str, url: &str) -> Config {
-        Config { sources: [(name.to_string(), Entry::Url(url.to_string()))].into(), memory_limit_mb: 1, run_at_source: true }
+        Config::of([(name.to_string(), Entry::Url(url.to_string()))].into())
     }
 
     #[test]
@@ -133,5 +230,19 @@ mod tests {
         assert!(!c.sources["a"].writable && c.sources["b"].writable);
         assert_eq!(c.sources["b"].exclude, ["tmp_*"]);
         assert!(Config::from_toml("[sources]\na = { url = 'x', writeable = true }").is_err());
+    }
+
+    #[test]
+    fn user_and_password_apart_from_the_url() {
+        let toml = "[sources]
+            a = { url = 'postgres://h/db', user = 'eu', password = 'p@/${X}' }
+            b = { url = 'jdbc:oracle:thin:@h', user = 'eu', password = '${X}', driver = 'o.jar', properties = { k = 'v' } }";
+        let c: Config = toml::from_str(toml).unwrap();
+        let c = c.resolve(|_| Some("1:2".into())).unwrap();
+        assert_eq!(c.sources["a"].url, "postgres://eu:p%40%2F1%3A2@h/db");
+        let jdbc = &c.sources["b"].jdbc;
+        assert_eq!((jdbc.properties["password"].as_str(), jdbc.properties["k"].as_str()), ("1:2", "v"));
+        assert_eq!(jdbc.driver, ["o.jar"]);
+        assert!(Config::from_toml("[sources]\na = { url = 'mysql://h', driver = 'x' }").is_err());
     }
 }

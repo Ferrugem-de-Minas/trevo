@@ -63,7 +63,7 @@ fn column(name: String, native: String, nullable: bool, pk: Option<u16>, exact: 
         "uuid" => Mapping { filter: Filter::Uuid(X.into()), ..same(ColType::Text, "{}::text") },
         _ => opaque(ColType::Text, "{}::text"),
     };
-    Column { name, native, nullable, pk, map }
+    Column { name, real: None, native, nullable, pk, map }
 }
 
 const TABLES: &str = "

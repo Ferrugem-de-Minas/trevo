@@ -5,9 +5,17 @@ mod common;
 use common::{configured, error, rows};
 use trevo::application::engine::{Engine, Outcome};
 
-/// Every source of dev/trevo.toml, now writable.
+/// Every source of dev/trevo.toml, now writable. The SQLite file is a copy, so
+/// that the tests that read it at the same time don't wait for these.
 async fn writable() -> Option<Engine> {
+    static COPY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     configured(|toml| {
+        let copy = COPY.get_or_init(|| {
+            let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("escrita.sqlite");
+            std::fs::copy("dev/metas.sqlite", &path).unwrap();
+            path.display().to_string()
+        });
+        let toml = toml.replace("dev/metas.sqlite", copy);
         let lines = toml.lines().map(|l| match l.split_once(" = \"") {
             Some((name, url)) => format!("{name} = {{ url = \"{}, writable = true }}", url),
             None => l.to_string(),
@@ -157,4 +165,19 @@ async fn a_source_is_read_only_until_told_otherwise() {
     assert!(failure.contains("EXECUTE ON"), "{failure}");
     let failure = error(&e, "create table vendas.x (id int)").await;
     assert!(failure.contains("DDL not supported"), "{failure}");
+}
+
+/// n = n + 1 depends on what was read. Two at the same time must never lose one.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_updates_are_never_lost() {
+    let Some(e) = tables("disputa").await else { return };
+    for (s, ..) in TABLES.iter().filter(|t| t.0 != "eventos") {
+        let t = format!("{s}.disputa");
+        change(&e, &format!("insert into {t} (id, n) values (1, 0)")).await.unwrap();
+        let sql = &format!("update {t} set n = n + 1 where id = 1");
+        let results = futures::future::join_all((0..12).map(|_| change(&e, sql))).await;
+        let done = results.iter().filter(|r| r.is_ok()).count();
+        assert!(done > 0, "{s}: {results:?}");
+        assert_eq!(rows(&e, &format!("select cast(n as int) from {t}")).await, [done.to_string()], "{s}: {results:?}");
+    }
 }

@@ -112,7 +112,7 @@ async fn insert(ctx: &SessionContext, table: &RemoteTable, input: &Arc<LogicalPl
     let q = table.source.dialect();
     let picked: Vec<usize> =
         (0..table.columns.len()).filter(|i| named.is_empty() || named.contains(&table.columns[*i].name)).collect();
-    let names: Vec<_> = picked.iter().map(|i| q.quote(&table.columns[*i].name)).collect();
+    let names: Vec<_> = picked.iter().map(|i| table.columns[*i].quoted(q)).collect();
     let head = format!("INSERT INTO {} ({}) VALUES ", table.from, names.join(", "));
     let mut source = rows(ctx, input.as_ref().clone()).await?;
     // SQLite can't be written to while another connection reads it.
@@ -181,7 +181,7 @@ fn key(table: &RemoteTable) -> Result<Vec<usize>> {
 }
 
 fn matches(batch: &RecordBatch, at_: usize, row: usize, c: &Column, q: Dialect) -> Result<String> {
-    let name = q.quote(&c.name);
+    let name = c.quoted(q);
     let sql = match &c.map.filter {
         Filter::Expr(sql) | Filter::Uuid(sql) => at(sql, &name),
         Filter::No => name.clone(),
@@ -264,7 +264,7 @@ async fn update(ctx: &SessionContext, table: &RemoteTable, dml: &DmlStatement) -
                 let array = v.cast_to(&c.ty().arrow())?.to_array()?;
                 let sql = storable(&value(array.as_ref(), 0, c.ty()), c.ty(), q)
                     .map_err(|e| DataFusionError::Execution(format!("column {}: {e}", c.name)))?;
-                set.push(format!("{} = {sql}", q.quote(&c.name)));
+                set.push(format!("{} = {sql}", c.quoted(q)));
             }
             let sql = q.update(&table.from, &set.join(", "), &condition);
             let counted_before = count_first(ctx, &projection.input, q).await?;
@@ -312,7 +312,7 @@ async fn update(ctx: &SessionContext, table: &RemoteTable, dml: &DmlStatement) -
             let mut set = vec![];
             for (n, (i, _)) in changed.iter().enumerate() {
                 let c = &table.columns[*i];
-                set.push(format!("{} = {}", q.quote(&c.name), cell(&batch, key.len() + read.len() + n, row, c, q)?));
+                set.push(format!("{} = {}", c.quoted(q), cell(&batch, key.len() + read.len() + n, row, c, q)?));
             }
             statements.push(q.update(&table.from, &set.join(", "), &format!(" WHERE {}", wanted.join(" AND "))));
         }

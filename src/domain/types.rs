@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
+use super::dialect::Dialect;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColType {
     Bool,
@@ -64,6 +66,27 @@ impl ColType {
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => ColType::Binary,
             DataType::Dictionary(_, v) => ColType::from_arrow(v),
             _ => ColType::Text,
+        }
+    }
+}
+
+impl ColType {
+    /// The number that stands for the type in the conversations with Java.
+    pub fn code(self) -> u8 {
+        match self {
+            ColType::Bool => 1,
+            ColType::Int16 => 2,
+            ColType::Int32 => 3,
+            ColType::Int64 => 4,
+            ColType::Float32 => 5,
+            ColType::Float64 => 6,
+            ColType::Decimal(..) => 7,
+            ColType::Date => 8,
+            ColType::Time => 9,
+            ColType::Timestamp => 10,
+            ColType::TimestampTz => 11,
+            ColType::Text => 12,
+            ColType::Binary => 13,
         }
     }
 }
@@ -141,6 +164,9 @@ impl Mapping {
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
+    /// The name in the database, when it is not `name`: Oracle, for example,
+    /// calls ID what everybody writes as id.
+    pub real: Option<String>,
     /// The type as the database calls it.
     pub native: String,
     pub nullable: bool,
@@ -153,12 +179,19 @@ impl Column {
     pub fn ty(&self) -> ColType {
         self.map.ty
     }
+
+    /// The way to write it in the SQL of its database.
+    pub fn quoted(&self, dialect: Dialect) -> String {
+        dialect.quote(self.real.as_ref().unwrap_or(&self.name))
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Table {
     pub schema: String,
     pub name: String,
+    /// What to write after FROM, when it is not simply schema.name.
+    pub relation: Option<String>,
     pub is_view: bool,
     pub rows: Option<u64>,
     pub columns: Vec<Column>,

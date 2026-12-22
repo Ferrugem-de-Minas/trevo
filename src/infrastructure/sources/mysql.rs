@@ -81,7 +81,7 @@ fn column(name: String, native: String, nullable: bool, pk: Option<u16>) -> Colu
         // time goes from -838h to 838h, so it is not a time of day.
         _ => Mapping::opaque(ColType::Text, text),
     };
-    Column { name, native, nullable, pk, map }
+    Column { name, real: None, native, nullable, pk, map }
 }
 
 const TABLES: &str = "

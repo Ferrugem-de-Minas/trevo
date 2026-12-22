@@ -22,6 +22,17 @@ pub struct SourceSettings {
     /// Patterns over `schema.table`, where `*` is any text. Empty includes everything.
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// For the databases that Trevo reaches through their own JDBC driver.
+    pub jdbc: JdbcSettings,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JdbcSettings {
+    /// The JARs of the driver.
+    pub driver: Vec<String>,
+    /// Only for drivers that don't announce themselves.
+    pub class: String,
+    pub properties: BTreeMap<String, String>,
 }
 
 impl SourceSettings {
@@ -56,6 +67,10 @@ pub struct Settings {
     pub memory_limit_mb: usize,
     /// Whether joins and aggregations over a single source may run there.
     pub run_at_source: bool,
+    /// How long a result may be reused. Zero turns it off.
+    pub cache: std::time::Duration,
+    /// Name -> definition in SQL, with the arguments as $1, $2...
+    pub functions: BTreeMap<String, String>,
 }
 
 /// Finds the adapter for a source.

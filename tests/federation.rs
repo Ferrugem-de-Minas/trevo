@@ -5,10 +5,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{configured, error, rows, run, text};
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::util::display::array_value_to_string;
-use datafusion::common::ScalarValue;
+use common::{configured, error, rows};
 use futures::StreamExt;
 use trevo::application::engine::Engine;
 
@@ -23,102 +20,20 @@ async fn engine(extra: &str) -> Option<Engine> {
 
 const TYPES: [&str; 5] = ["vendas.tipos", "crm.tipos", "crm_maria.tipos", "eventos.tipos", "metas.metas"];
 
-/// The promise the whole design rests on: sending a filter to the database never
-/// changes the result. A LIMIT below the filter keeps it from being sent.
+/// The promise the whole design rests on.
 #[tokio::test(flavor = "multi_thread")]
 async fn sending_filters_never_changes_the_result() {
     let (Some(e), Some(apart)) = (engine("").await, engine_apart().await) else { return };
-    let mut conditions: Vec<(&str, String, Vec<ScalarValue>)> = vec![];
-    for table in TYPES {
-        for batch in run(&e, &format!("select * from {table}"), vec![]).await.unwrap() {
-            for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-                let name = field.name();
-                conditions.push((table, format!("{name} is null"), vec![]));
-                conditions.push((table, format!("{name} is not null"), vec![]));
-                for row in 0..batch.num_rows() {
-                    let value = ScalarValue::try_from_array(column, row).unwrap();
-                    if value.is_null() {
-                        continue;
-                    }
-                    for op in ["=", "<>", "<", "<=", ">", ">="] {
-                        conditions.push((table, format!("{name} {op} $1"), vec![value.clone()]));
-                    }
-                    conditions.push((table, format!("{name} in ($1, $2)"), vec![value.clone(), value]));
-                }
-            }
-        }
-    }
-    let checked = conditions.len();
-    let count = |e, from: String, condition: String, params| async move {
-        let sql = format!("select count(*) from {from} where {condition}");
-        let batches = run(e, &sql, params).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
-        array_value_to_string(batches[0].column(0), 0).unwrap()
-    };
-    let (e, apart) = (&e, &apart);
-    let checks = conditions.into_iter().map(|(table, condition, params)| async move {
-        let local = count(e, format!("(select * from {table} limit 1000000)"), condition.clone(), params.clone()).await;
-        // All in the database, and only as a sieve that Trevo applies again.
-        let exact = count(e, table.into(), condition.clone(), params.clone()).await;
-        let sieved = count(apart, table.into(), condition.clone(), params.clone()).await;
-        (exact != local || sieved != local)
-            .then(|| format!("{table}: {condition} {params:?}: {exact} and {sieved} instead of {local}"))
-    });
-    let wrong: Vec<String> = futures::stream::iter(checks).buffer_unordered(8).filter_map(|r| async { r }).collect().await;
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let checked = common::filters_agree(&e, &apart, &TYPES).await;
     assert!(checked > 800, "only {checked}");
 }
 
-/// The other half of the promise: a join, a group or the first rows give the same
-/// whether they run in the database or here.
+/// The other half of the promise.
 #[tokio::test(flavor = "multi_thread")]
 async fn running_at_the_source_never_changes_the_result() {
     let (Some(e), Some(apart)) = (engine("").await, engine_apart().await) else { return };
-    let mut queries: Vec<String> = vec![];
-    for table in TYPES {
-        let id = if table == "metas.metas" { "cliente_id" } else { "id" };
-        let sample = run(&e, &format!("select * from {table} limit 1"), vec![]).await.unwrap();
-        for field in sample[0].schema().fields() {
-            let c = field.name();
-            queries.push(format!("select {c}, count(*) from {table} group by {c}"));
-            queries.push(format!("select distinct {c}, {id} from {table}"));
-            queries.push(format!("select count({c}), count(distinct {c}) from {table}"));
-            queries.push(format!("select a.{id}, b.{id}, b.{c} from {table} a join {table} b on a.{c} = b.{c}"));
-            queries.push(format!("select a.{id}, b.{c} from {table} a left join {table} b on a.{c} = b.{c} and b.{id} > 1"));
-            for order in ["asc nulls first", "asc nulls last", "desc nulls first", "desc nulls last"] {
-                queries.push(format!("select {id}, {c} from {table} order by {c} {order}, {id} limit 2"));
-            }
-            for f in ["min", "max"] {
-                queries.push(format!("select {f}({c}) from {table}"));
-                queries.push(format!("select {f}({c}) from {table} where {id} > 1000"));
-            }
-            if field.data_type().is_numeric() {
-                // Averaging integers beyond 2^53, PostgreSQL is exact and Trevo is not.
-                let exact = !(field.data_type().is_integer() && c.ends_with("i8"));
-                for f in ["sum", "avg"].into_iter().filter(|f| exact || *f == "sum") {
-                    queries.push(format!("select {f}({c}) from {table}"));
-                    queries.push(format!("select {f}({c}) from {table} where {id} > 1000"));
-                    queries.push(format!("select {id} % 2, {f}({c}) from {table} group by 1"));
-                }
-            }
-        }
-    }
-    let total = queries.len();
-    let (e, apart) = (&e, &apart);
-    let checks = queries.into_iter().map(|sql| async move {
-        let of = |r: Result<Vec<RecordBatch>, String>| {
-            r.map(|batches| {
-                let mut rows = text(&batches);
-                rows.sort();
-                rows
-            })
-        };
-        let (there, here) = (of(run(e, &sql, vec![]).await), of(run(apart, &sql, vec![]).await));
-        let both_fail = there.is_err() && here.is_err();
-        (there != here && !both_fail).then(|| format!("{sql}\n    there: {there:?}\n    here:  {here:?}"))
-    });
-    let wrong: Vec<String> = futures::stream::iter(checks).buffer_unordered(8).filter_map(|r| async { r }).collect().await;
-    assert!(wrong.is_empty(), "{} of {total}\n{}", wrong.len(), wrong.join("\n"));
-    assert!(total > 800, "only {total}");
+    let checked = common::sources_agree(&e, &apart, &TYPES).await;
+    assert!(checked > 800, "only {checked}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -299,4 +214,79 @@ async fn dropping_a_result_stops_the_server() {
         }
     });
     futures::future::join_all(checks).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_of_other_databases_and_of_the_user() {
+    let Some(e) = engine("\n[functions]\ndobro = \"$1 * 2\"\n").await else { return };
+    for (sql, expected) in [
+        ("select dobro(dobro(3))", "12"),
+        ("select year('2011-07-06'), month(date '2011-07-06'), day(timestamp '2011-07-06 10:00:00')", "2011|7|6"),
+        ("select dateadd(date '2011-07-06', interval 3 days)", "2011-07-09"),
+        ("select iif(1 > 2, 'a', 'b'), ifnull(null, 'c'), len('água'), charindex('J', 'UnityJDBC')", "b|c|4|6"),
+        ("select true xor false, true xor true", "true|false"),
+        (
+            "select ascii('xyz'), ceil(-42.8), power(9, 3), sqrt(4.0), replace('abUab', 'ab', 'X'), log(100.0)",
+            "120|-42.0|729.0|2.0|XUX|2.0",
+        ),
+        ("select match_text(' Ana', 'ANA'), match_number(1.0, 1.05, 0.1), similarity('José', 'Jose')", "true|true|0.75"),
+        ("select match_date(date '2026-01-01', timestamp '2026-01-01 00:00:05', 10)", "true"),
+    ] {
+        assert_eq!(rows(&e, sql).await, [expected], "{sql}");
+    }
+    let sql = "select group_concat(id) from (select id from crm.clientes order by id)";
+    assert_eq!(rows(&e, sql).await, ["1,2,3,49999"]);
+    // The definition reaches the database.
+    let plan = rows(&e, "explain select count(*) from vendas.tipos where year(ts) = 2026 and len(txt) > 3").await.join("\n");
+    assert!(plan.contains("TIMESTAMP '2027-01-01") && plan.contains("length("), "{plan}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joins_larger_than_the_memory_go_to_the_disk() {
+    let small = |toml: &str| format!("run_at_source = false\nmemory_limit_mb = 24\n{toml}");
+    let Some(e) = configured(small).await else { return };
+    let sql =
+        "select count(*), sum(length(a.chave) + length(b.chave)) from vendas.pedidos a join vendas.pedidos b on a.id = b.id";
+    assert_eq!(rows(&e, sql).await, ["300000|21600000"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn results_are_reused_only_when_asked_and_never_after_a_write() {
+    let cached = |toml: &str| {
+        let toml =
+            toml.replace("metas = \"sqlite:dev/metas.sqlite\"", "metas = { url = \"sqlite:dev/metas.sqlite\", writable = true }");
+        format!("cache_seconds = 60\n{toml}")
+    };
+    let (Some(e), Some(other)) = (configured(cached).await, configured(cached).await) else { return };
+    e.run("execute on metas drop table if exists guarda", vec![], None).await.unwrap();
+    e.run("execute on metas create table guarda (id integer primary key)", vec![], None).await.unwrap();
+    other.refresh("metas").await.unwrap();
+    let sql = "select count(*) from metas.guarda";
+    assert_eq!(rows(&e, sql).await, ["0"]);
+    other.run("insert into metas.guarda values (1)", vec![], None).await.unwrap();
+    assert_eq!(rows(&e, sql).await, ["0"], "kept");
+    assert_eq!(rows(&other, sql).await, ["1"]);
+    e.run("insert into metas.guarda values (2)", vec![], None).await.unwrap();
+    assert_eq!(rows(&e, sql).await, ["2"]);
+    assert_ne!(rows(&e, "select random()").await, rows(&e, "select random()").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sources_come_and_go() {
+    let only = |toml: &str| {
+        toml.replace(
+            "vendas = \"postgres",
+            "vendas = { include = [\"p*\", \"Arquivo.*\"], exclude = [\"*recentes\"], url = \"postgres",
+        )
+        .replace("/vendas\"", "/vendas\" }")
+    };
+    let Some(e) = configured(only).await else { return };
+    let tables = "select table_name from information_schema.tables where table_catalog = 'vendas' and table_schema <> 'information_schema' order by 1";
+    assert_eq!(rows(&e, tables).await, ["Nota Fiscal", "pedidos"]);
+    assert!(e.remove_source("vendas") && !e.remove_source("vendas"));
+    assert!(error(&e, "select * from vendas.pedidos").await.contains("not found"));
+    let settings = |url: &str| trevo::application::ports::SourceSettings { url: url.into(), ..Default::default() };
+    e.put_source("outra", settings("sqlite:dev/metas.sqlite")).await.unwrap();
+    assert_eq!(rows(&e, "select count(*) from outra.metas").await, rows(&e, "select count(*) from metas.metas").await);
+    assert!(e.put_source("ruim", settings("sqlite:nao/existe")).await.is_err());
 }

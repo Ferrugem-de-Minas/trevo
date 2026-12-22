@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
-use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
+use datafusion::catalog::{
+    CatalogProvider, CatalogProviderList, SchemaProvider, Session, TableFunctionArgs, TableFunctionImpl, TableProvider,
+};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -43,14 +45,62 @@ impl Member {
     }
 }
 
-pub type Members = Arc<BTreeMap<String, Arc<Member>>>;
+/// The sources of a session, which may change while it is open.
+#[derive(Debug, Default)]
+pub struct Members(RwLock<BTreeMap<String, Arc<Member>>>);
+
+impl Members {
+    pub fn get(&self, name: &str) -> Option<Arc<Member>> {
+        self.0.read().unwrap().get(name).cloned()
+    }
+
+    pub fn all(&self) -> Vec<Arc<Member>> {
+        self.0.read().unwrap().values().cloned().collect()
+    }
+
+    pub fn names(&self) -> String {
+        self.0.read().unwrap().keys().cloned().collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn put(&self, member: Arc<Member>) {
+        self.0.write().unwrap().insert(member.name.clone(), member);
+    }
+
+    pub fn remove(&self, name: &str) -> bool {
+        self.0.write().unwrap().remove(name).is_some()
+    }
+}
+
+/// The catalog where `source.table` is looked up.
+pub const HOME: &str = "trevo";
+
+/// One catalog per source, plus `HOME`.
+#[derive(Debug)]
+pub struct Catalogs(pub Arc<Members>);
+
+impl CatalogProviderList for Catalogs {
+    fn register_catalog(&self, _: String, _: Arc<dyn CatalogProvider>) -> Option<Arc<dyn CatalogProvider>> {
+        None
+    }
+
+    fn catalog_names(&self) -> Vec<String> {
+        let names = self.0.all().into_iter().map(|m| m.name.clone());
+        names.chain([HOME.to_string()]).collect()
+    }
+
+    fn catalog(&self, name: &str) -> Option<Arc<dyn CatalogProvider>> {
+        let member = self.0.get(name);
+        (member.is_some() || name == HOME)
+            .then(|| Arc::new(Catalog { member, members: self.0.clone() }) as Arc<dyn CatalogProvider>)
+    }
+}
 
 /// `source.schema.table`. An unknown schema that is the name of a source stands
 /// for its default schema, so `source.table` works from anywhere.
 #[derive(Debug)]
-pub struct Catalog {
-    pub member: Option<Arc<Member>>,
-    pub members: Members,
+struct Catalog {
+    member: Option<Arc<Member>>,
+    members: Arc<Members>,
 }
 
 impl CatalogProvider for Catalog {
@@ -61,7 +111,7 @@ impl CatalogProvider for Catalog {
                 names.dedup();
                 names
             }
-            None => self.members.keys().cloned().collect(),
+            None => self.members.all().iter().map(|m| m.name.clone()).collect(),
         }
     }
 
@@ -79,7 +129,7 @@ impl CatalogProvider for Catalog {
                 return Some(of(m, name.into()));
             }
         }
-        self.members.get(name).map(|m| of(m, m.default_schema()))
+        self.members.get(name).map(|m| of(&m, m.default_schema()))
     }
 }
 
@@ -101,7 +151,8 @@ impl SchemaProvider for RemoteSchema {
         let Some(table) = tables.iter().find(|t| t.schema == self.schema && t.name == name) else { return Ok(None) };
         let source = self.member.source.clone().expect("a source with tables is connected");
         let q = source.dialect();
-        let from = format!("{}.{}", q.quote(&table.schema), q.quote(&table.name));
+        let plain = || format!("{}.{}", q.quote(&table.schema), q.quote(&table.name));
+        let from = table.relation.clone().unwrap_or_else(plain);
         Ok(Some(Arc::new(RemoteTable {
             schema: arrow_schema(&table.columns),
             columns: table.columns.clone().into(),
@@ -213,7 +264,7 @@ impl RemoteExec {
             self.columns
                 .iter()
                 .enumerate()
-                .map(|(i, c)| format!("{} AS trevo_{i}", at(&c.map.select, &q.quote(&c.name))))
+                .map(|(i, c)| format!("{} AS trevo_{i}", at(&c.map.select, &c.quoted(q))))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -332,7 +383,14 @@ impl ExecutionPlan for RemoteExec {
 
 /// `SELECT 1`, when only the number of rows matters.
 fn one() -> Column {
-    Column { name: "one".into(), native: String::new(), nullable: false, pk: None, map: Mapping::opaque(ColType::Int64, "1") }
+    Column {
+        name: "one".into(),
+        real: None,
+        native: String::new(),
+        nullable: false,
+        pk: None,
+        map: Mapping::opaque(ColType::Int64, "1"),
+    }
 }
 
 fn scan_schema(node: &RemoteExec) -> SchemaRef {
@@ -353,7 +411,7 @@ fn rename(batch: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch> {
 
 /// `remote('source', 'query in its own SQL')`.
 #[derive(Debug)]
-pub struct RemoteFunction(pub Members);
+pub struct RemoteFunction(pub Arc<Members>);
 
 impl TableFunctionImpl for RemoteFunction {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
@@ -365,8 +423,7 @@ impl TableFunctionImpl for RemoteFunction {
             return plan_err!("remote() takes two constant texts: remote('source', 'select ...')");
         };
         let Some(member) = self.0.get(name) else {
-            let known: Vec<_> = self.0.keys().map(String::as_str).collect();
-            return plan_err!("remote(): there is no source {name}; the sources are {}", known.join(", "));
+            return plan_err!("remote(): there is no source {name}; the sources are {}", self.0.names());
         };
         let source = match (&member.tables, &member.source) {
             (Ok(_), Some(source)) => source.clone(),

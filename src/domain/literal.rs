@@ -14,7 +14,7 @@ pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<
         (ScalarValue::Dictionary(_, v), _) => comparable(v, ty, dialect),
         (ScalarValue::Boolean(Some(v)), ColType::Bool) => match dialect {
             Sqlite | SqlServer => Some((*v as i32).to_string()),
-            Oracle | Unknown | Documents => None,
+            Oracle | Unknown(_) | Documents => None,
             _ => Some(v.to_string()),
         },
         (ScalarValue::Int16(Some(v)), ColType::Int16) => Some(v.to_string()),
@@ -36,7 +36,9 @@ pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<
         | (ScalarValue::TimestampMicrosecond(Some(us), Some(_)), ColType::TimestampTz) => timestamp(*us, ty, dialect),
         (ScalarValue::Utf8(Some(v)) | ScalarValue::Utf8View(Some(v)) | ScalarValue::LargeUtf8(Some(v)), ColType::Text) => {
             // For Oracle '' is NULL, and some databases stop at a NUL.
-            (!v.contains('\0') && !(dialect == Oracle && v.is_empty())).then(|| dialect.string(v))
+            // And some, among the unknown ones, give a meaning to the backslash.
+            let odd = v.contains('\0') || (matches!(dialect, Unknown(_)) && v.contains('\\'));
+            (!odd && !(dialect == Oracle && v.is_empty())).then(|| dialect.string(v))
         }
         _ => None,
     }
@@ -48,10 +50,13 @@ pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, 
     Ok(match (value, ty) {
         (Value::Null, _) => "NULL".into(),
         (Value::Int(v), ColType::Bool) => match dialect {
-            Postgres | Clickhouse => (*v != 0).to_string(),
+            Postgres | Clickhouse | Ansi | Unknown(_) => (*v != 0).to_string(),
             _ => v.to_string(),
         },
         (Value::Int(v), ColType::Date) => date(*v, dialect).ok_or_else(range)?,
+        (Value::Int(v), ColType::Time) if matches!(dialect, Ansi | Unknown(_)) && v % 1_000_000 == 0 => {
+            format!("{{t '{}'}}", &time_text(*v)[..8])
+        }
         (Value::Int(v), ColType::Time) => format!("'{}'", time_text(*v)),
         (Value::Int(v), ColType::Timestamp | ColType::TimestampTz) => timestamp(*v, ty, dialect).ok_or_else(range)?,
         (Value::Int(v), _) => v.to_string(),
@@ -69,12 +74,17 @@ pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, 
         (Value::Text(v), _) if v.contains('\0') && dialect == Postgres => {
             return Err("PostgreSQL can't store a text with the character NUL".into())
         }
+        (Value::Text(v), _) if v.contains('\\') && matches!(dialect, Unknown(_)) => {
+            return Err("Trevo doesn't know how this database writes a text with a backslash".into())
+        }
         (Value::Text(v), _) => dialect.string(v),
         (Value::Bytes(v), _) => {
             let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
             match dialect {
                 Postgres => format!("'\\x{hex}'"),
                 Clickhouse => format!("unhex('{hex}')"),
+                Oracle => format!("hextoraw('{hex}')"),
+                SqlServer => format!("0x{hex}"),
                 _ => format!("x'{hex}'"),
             }
         }
@@ -95,7 +105,9 @@ fn date(days: i64, dialect: Dialect) -> Option<String> {
         Clickhouse => Some(format!("toDate32('{text}')")),
         SqlServer => Some(format!("CAST('{text}' AS date)")),
         Sqlite => Some(format!("'{text}'")),
-        Unknown | Documents => None,
+        Documents => None,
+        // The JDBC driver turns this into what its database takes.
+        Ansi | Unknown(_) => Some(format!("{{d '{text}'}}")),
         _ => Some(format!("DATE '{text}'")),
     }
 }
@@ -108,7 +120,10 @@ fn timestamp(micros: i64, ty: ColType, dialect: Dialect) -> Option<String> {
         SqlServer if ty == ColType::Timestamp => Some(format!("CAST('{text}' AS datetime2(6))")),
         Sqlite => Some(format!("'{text}'")),
         Postgres | Mysql => Some(format!("TIMESTAMP '{text}'")),
-        Oracle | Ansi if ty == ColType::Timestamp => Some(format!("TIMESTAMP '{text}'")),
+        Ansi | Unknown(_) if ty == ColType::Timestamp => Some(format!("{{ts '{text}'}}")),
+        Oracle if ty == ColType::Timestamp => Some(format!("TIMESTAMP '{text}'")),
+        Oracle | Ansi | Unknown(_) => Some(format!("TIMESTAMP '{text}+00:00'")),
+        SqlServer => Some(format!("CAST('{text}+00:00' AS datetimeoffset(6))")),
         _ => None,
     }
 }

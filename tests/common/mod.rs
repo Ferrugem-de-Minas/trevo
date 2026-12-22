@@ -18,8 +18,8 @@ pub async fn configured(change: impl Fn(&str) -> String) -> Option<Engine> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = change(&std::fs::read_to_string("dev/trevo.toml").unwrap());
-    let engine = Engine::open(&Config::from_toml(&config).unwrap(), &Connector).await.unwrap();
-    for m in engine.members.values().filter(|m| m.name != "fora") {
+    let engine = Engine::open(&Config::from_toml(&config).unwrap(), Arc::new(Connector::default())).await.unwrap();
+    for m in engine.members.all().iter().filter(|m| m.name != "fora") {
         assert!(m.tables.is_ok(), "{}: {:?}", m.name, m.tables);
     }
     Some(engine)
@@ -52,4 +52,96 @@ pub fn text(batches: &[RecordBatch]) -> Vec<String> {
 
 pub async fn error(e: &Engine, sql: &str) -> String {
     run(e, sql, vec![]).await.expect_err(sql)
+}
+
+/// Sending a filter to the database never changes the result. A LIMIT below the
+/// filter keeps it from being sent. Gives the number of conditions checked.
+pub async fn filters_agree(e: &Engine, apart: &Engine, tables: &[&'static str]) -> usize {
+    let mut conditions: Vec<(&str, String, Vec<ScalarValue>)> = vec![];
+    for &table in tables {
+        for batch in run(e, &format!("select * from {table}"), vec![]).await.unwrap() {
+            for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+                let name = field.name();
+                conditions.push((table, format!("{name} is null"), vec![]));
+                conditions.push((table, format!("{name} is not null"), vec![]));
+                for row in 0..batch.num_rows() {
+                    let value = ScalarValue::try_from_array(column, row).unwrap();
+                    if value.is_null() {
+                        continue;
+                    }
+                    for op in ["=", "<>", "<", "<=", ">", ">="] {
+                        conditions.push((table, format!("{name} {op} $1"), vec![value.clone()]));
+                    }
+                    conditions.push((table, format!("{name} in ($1, $2)"), vec![value.clone(), value]));
+                }
+            }
+        }
+    }
+    let checked = conditions.len();
+    let count = |e, from: String, condition: String, params| async move {
+        let sql = format!("select count(*) from {from} where {condition}");
+        let batches = run(e, &sql, params).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+        array_value_to_string(batches[0].column(0), 0).unwrap()
+    };
+    let checks = conditions.into_iter().map(|(table, condition, params)| async move {
+        let local = count(e, format!("(select * from {table} limit 1000000)"), condition.clone(), params.clone()).await;
+        // All in the database, and only as a sieve that Trevo applies again.
+        let exact = count(e, table.into(), condition.clone(), params.clone()).await;
+        let sieved = count(apart, table.into(), condition.clone(), params.clone()).await;
+        (exact != local || sieved != local)
+            .then(|| format!("{table}: {condition} {params:?}: {exact} and {sieved} instead of {local}"))
+    });
+    let wrong: Vec<String> = futures::stream::iter(checks).buffer_unordered(8).filter_map(|r| async { r }).collect().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    checked
+}
+
+/// A join, a group or the first rows give the same whether they run in the
+/// database or here. Gives the number of queries checked.
+pub async fn sources_agree(e: &Engine, apart: &Engine, tables: &[&'static str]) -> usize {
+    let mut queries: Vec<String> = vec![];
+    for &table in tables {
+        let id = if table == "metas.metas" { "cliente_id" } else { "id" };
+        let sample = run(e, &format!("select * from {table} limit 1"), vec![]).await.unwrap();
+        for field in sample[0].schema().fields() {
+            let c = field.name();
+            queries.push(format!("select {c}, count(*) from {table} group by {c}"));
+            queries.push(format!("select distinct {c}, {id} from {table}"));
+            queries.push(format!("select count({c}), count(distinct {c}) from {table}"));
+            queries.push(format!("select a.{id}, b.{id}, b.{c} from {table} a join {table} b on a.{c} = b.{c}"));
+            queries.push(format!("select a.{id}, b.{c} from {table} a left join {table} b on a.{c} = b.{c} and b.{id} > 1"));
+            for order in ["asc nulls first", "asc nulls last", "desc nulls first", "desc nulls last"] {
+                queries.push(format!("select {id}, {c} from {table} order by {c} {order}, {id} limit 2"));
+            }
+            for f in ["min", "max"] {
+                queries.push(format!("select {f}({c}) from {table}"));
+                queries.push(format!("select {f}({c}) from {table} where {id} > 1000"));
+            }
+            if field.data_type().is_numeric() {
+                // Averaging integers beyond 2^53, PostgreSQL is exact and Trevo is not.
+                let exact = !(field.data_type().is_integer() && c.ends_with("i8"));
+                for f in ["sum", "avg"].into_iter().filter(|f| exact || *f == "sum") {
+                    queries.push(format!("select {f}({c}) from {table}"));
+                    queries.push(format!("select {f}({c}) from {table} where {id} > 1000"));
+                    queries.push(format!("select {id} % 2, {f}({c}) from {table} group by 1"));
+                }
+            }
+        }
+    }
+    let total = queries.len();
+    let checks = queries.into_iter().map(|sql| async move {
+        let of = |r: Result<Vec<RecordBatch>, String>| {
+            r.map(|batches| {
+                let mut rows = text(&batches);
+                rows.sort();
+                rows
+            })
+        };
+        let (there, here) = (of(run(e, &sql, vec![]).await), of(run(apart, &sql, vec![]).await));
+        let both_fail = there.is_err() && here.is_err();
+        (there != here && !both_fail).then(|| format!("{sql}\n    there: {there:?}\n    here:  {here:?}"))
+    });
+    let wrong: Vec<String> = futures::stream::iter(checks).buffer_unordered(8).filter_map(|r| async { r }).collect().await;
+    assert!(wrong.is_empty(), "{} of {total}\n{}", wrong.len(), wrong.join("\n"));
+    total
 }

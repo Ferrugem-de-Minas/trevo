@@ -162,7 +162,7 @@ fn column(name: String, native: String) -> Column {
         _ => Mapping::opaque(ColType::Text, string),
     };
     let nullable = native.contains("Nullable(");
-    Column { name, native, nullable, pk: None, map }
+    Column { name, real: None, native, nullable, pk: None, map }
 }
 
 fn str_at(row: &[serde_json::Value], i: usize) -> String {

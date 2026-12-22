@@ -147,12 +147,16 @@ impl Server {
                     };
                     let count = r.u32()?;
                     let sources = (0..count).map(|_| Ok((r.str()?, Entry::Url(r.str()?)))).collect::<Result<_, String>>()?;
-                    Config { sources, memory_limit_mb, run_at_source: true }.resolve(|name| std::env::var(name).ok())?
+                    Config { memory_limit_mb, ..Config::of(sources) }.resolve(|name| std::env::var(name).ok())?
                 };
-                let engine = Engine::open(&config, &Connector).await?;
-                let failures: Vec<_> =
-                    engine.members.values().filter_map(|m| Some(format!("{}: {}", m.name, m.tables.as_ref().err()?))).collect();
-                if failures.len() == engine.members.len() {
+                let engine = Engine::open(&config, Arc::new(Connector::default())).await?;
+                let failures: Vec<_> = engine
+                    .members
+                    .all()
+                    .iter()
+                    .filter_map(|m| Some(format!("{}: {}", m.name, m.tables.as_ref().err()?)))
+                    .collect();
+                if failures.len() == engine.members.all().len() {
                     return Err(format!("no source is available. {}", failures.join(". ")));
                 }
                 put_u32(&mut out, failures.len() as u32);
@@ -247,8 +251,8 @@ impl Server {
 }
 
 fn metadata(engine: &Engine, out: &mut Vec<u8>) {
-    put_u32(out, engine.members.len() as u32);
-    for m in engine.members.values() {
+    put_u32(out, engine.members.all().len() as u32);
+    for m in engine.members.all() {
         put_str(out, &m.name);
         put_str(out, &m.source.as_ref().map_or(String::new(), |s| s.product()));
         put_str(out, &m.default_schema());
@@ -349,22 +353,8 @@ fn put_str(out: &mut Vec<u8>, v: &str) {
 }
 
 fn put_type(out: &mut Vec<u8>, ty: ColType) {
-    let (code, p, s) = match ty {
-        ColType::Bool => (1, 0, 0),
-        ColType::Int16 => (2, 0, 0),
-        ColType::Int32 => (3, 0, 0),
-        ColType::Int64 => (4, 0, 0),
-        ColType::Float32 => (5, 0, 0),
-        ColType::Float64 => (6, 0, 0),
-        ColType::Decimal(p, s) => (7, p, s as u8),
-        ColType::Date => (8, 0, 0),
-        ColType::Time => (9, 0, 0),
-        ColType::Timestamp => (10, 0, 0),
-        ColType::TimestampTz => (11, 0, 0),
-        ColType::Text => (12, 0, 0),
-        ColType::Binary => (13, 0, 0),
-    };
-    out.extend([code, p, s]);
+    let (p, s) = if let ColType::Decimal(p, s) = ty { (p, s as u8) } else { (0, 0) };
+    out.extend([ty.code(), p, s]);
 }
 
 /// u32 rows; then, for each column, one byte per row (1 = NULL) and the values that are not NULL.

@@ -1,6 +1,7 @@
 //! One adapter per kind of database, all behind the `Source` port.
 
 mod clickhouse;
+mod jdbc;
 mod mysql;
 mod postgres;
 mod sqlite;
@@ -20,7 +21,11 @@ pub const BATCH_ROWS: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Opens a source by the scheme of its URL.
-pub struct Connector;
+#[derive(Default)]
+pub struct Connector {
+    /// Started by the first source that needs it.
+    bridge: Arc<jdbc::Bridge>,
+}
 
 impl Connect for Connector {
     fn connect(&self, settings: &SourceSettings) -> Result<Arc<dyn Source>, String> {
@@ -30,10 +35,12 @@ impl Connect for Connector {
             "mysql" | "mariadb" => Arc::new(mysql::Mysql::new(url)?),
             "sqlite" => Arc::new(sqlite::Sqlite::new(url)?),
             "clickhouse" | "http" | "https" => Arc::new(clickhouse::Clickhouse::new(url)?),
+            "jdbc" => Arc::new(jdbc::Jdbc::new(settings, self.bridge.clone())),
             // The URL may hold a password, so it never goes into a message.
             _ => {
                 return Err(
-                    "unknown kind of database: the URL must start with postgres://, mysql://, sqlite:// or clickhouse://".into()
+                    "unknown kind of database: the URL must start with postgres://, mysql://, sqlite:, clickhouse:// or jdbc:"
+                        .into(),
                 )
             }
         })
@@ -155,6 +162,8 @@ use cells;
 fn group(tables: &mut Vec<Table>, schema: &str, name: &str, is_view: bool, rows: Option<u64>, column: Column) {
     match tables.last_mut() {
         Some(t) if t.schema == schema && t.name == name => t.columns.push(column),
-        _ => tables.push(Table { schema: schema.into(), name: name.into(), is_view, rows, columns: vec![column] }),
+        _ => {
+            tables.push(Table { schema: schema.into(), name: name.into(), relation: None, is_view, rows, columns: vec![column] })
+        }
     }
 }

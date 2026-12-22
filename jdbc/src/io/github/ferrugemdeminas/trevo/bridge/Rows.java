@@ -1,0 +1,196 @@
+package io.github.ferrugemdeminas.trevo.bridge;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.Date;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+
+/** The result of a query, a page at a time. The types are the codes of src/interface/protocol.rs. */
+final class Rows {
+    private static final int PAGE = 2048;
+    private static final int PAGE_BYTES = 4 << 20;
+
+    private final Database database;
+    private final Connection connection;
+    private final Statement statement;
+    private final ResultSet result;
+    private final int[] types;
+    private boolean open = true;
+
+    Rows(Database database, DataInputStream in) throws SQLException, IOException {
+        String sql = Bridge.text(in);
+        int limit = in.readInt();
+        types = new int[in.readInt()];
+        for (int i = 0; i < types.length; i++) types[i] = in.readUnsignedByte();
+        this.database = database;
+        connection = database.borrow(false);
+        Statement created = null;
+        try {
+            created = connection.createStatement();
+            created.setFetchSize(PAGE);
+            if (limit > 0) created.setMaxRows(limit);
+            result = created.executeQuery(sql);
+        } catch (SQLException e) {
+            Database.quietly(created);
+            database.giveBack(connection);
+            throw e;
+        }
+        statement = created;
+    }
+
+    /** Writes the next rows. False when there are no more, and the result is closed. */
+    synchronized boolean page(DataOutputStream out) throws SQLException, IOException {
+        if (!open) throw new SQLException("the result is already closed");
+        int rows = 0;
+        int start = out.size();
+        try {
+            while (rows < PAGE && out.size() - start < PAGE_BYTES && result.next()) {
+                out.writeByte(1);
+                for (int i = 0; i < types.length; i++) cell(out, i + 1, types[i]);
+                rows++;
+            }
+        } catch (SQLException | IOException | RuntimeException e) {
+            close();
+            throw e;
+        }
+        out.writeByte(0);
+        boolean more = rows == PAGE || out.size() - start >= PAGE_BYTES;
+        out.writeBoolean(more);
+        if (!more) close();
+        return more;
+    }
+
+    private void close() {
+        open = false;
+        Database.quietly(result);
+        Database.quietly(statement);
+        database.giveBack(connection);
+    }
+
+    void cancel() {
+        try {
+            // Without the lock: a page may be on its way.
+            statement.cancel();
+        } catch (SQLException | LinkageError e) {
+            // Not every driver can.
+        }
+        synchronized (this) {
+            if (open) close();
+        }
+    }
+
+    private void cell(DataOutputStream out, int i, int type) throws SQLException, IOException {
+        switch (type) {
+            case 1: {
+                boolean v = result.getBoolean(i);
+                if (some(out, !result.wasNull())) out.writeLong(v ? 1 : 0);
+                break;
+            }
+            case 2: case 3: case 4: {
+                long v = result.getLong(i);
+                if (some(out, !result.wasNull())) out.writeLong(v);
+                break;
+            }
+            case 5: case 6: {
+                double v = result.getDouble(i);
+                if (some(out, !result.wasNull())) out.writeDouble(v);
+                break;
+            }
+            case 7: {
+                BigDecimal v = result.getBigDecimal(i);
+                if (some(out, v != null)) Bridge.put(out, v.toPlainString());
+                break;
+            }
+            case 8: {
+                LocalDate v = date(i);
+                if (some(out, v != null)) out.writeLong(v.toEpochDay());
+                break;
+            }
+            case 9: {
+                LocalTime v = time(i);
+                if (some(out, v != null)) out.writeLong(v.toNanoOfDay() / 1000);
+                break;
+            }
+            case 10: {
+                LocalDateTime v = timestamp(i);
+                if (some(out, v != null)) out.writeLong(micros(v.toInstant(ZoneOffset.UTC)));
+                break;
+            }
+            case 11: {
+                Instant v = instant(i);
+                if (some(out, v != null)) out.writeLong(micros(v));
+                break;
+            }
+            case 13: {
+                byte[] v = result.getBytes(i);
+                if (some(out, v != null)) Bridge.put(out, v);
+                break;
+            }
+            default: {
+                String v = result.getString(i);
+                if (some(out, v != null)) Bridge.put(out, v);
+            }
+        }
+    }
+
+    private static boolean some(DataOutputStream out, boolean present) throws IOException {
+        out.writeBoolean(present);
+        return present;
+    }
+
+    private static long micros(Instant t) {
+        return Math.addExact(Math.multiplyExact(t.getEpochSecond(), 1_000_000L), t.getNano() / 1000);
+    }
+
+    // The java.time classes came with JDBC 4.2. The older ones go through the time zone of this
+    // computer, where some hours don't exist, so they are the last resort.
+    private LocalDate date(int i) throws SQLException {
+        try {
+            return result.getObject(i, LocalDate.class);
+        } catch (SQLException | RuntimeException | LinkageError e) {
+            Date v = result.getDate(i);
+            return v == null ? null : v.toLocalDate();
+        }
+    }
+
+    private LocalTime time(int i) throws SQLException {
+        try {
+            return result.getObject(i, LocalTime.class);
+        } catch (SQLException | RuntimeException | LinkageError e) {
+            Time v = result.getTime(i);
+            return v == null ? null : v.toLocalTime();
+        }
+    }
+
+    private LocalDateTime timestamp(int i) throws SQLException {
+        try {
+            return result.getObject(i, LocalDateTime.class);
+        } catch (SQLException | RuntimeException | LinkageError e) {
+            Timestamp v = result.getTimestamp(i);
+            return v == null ? null : v.toLocalDateTime();
+        }
+    }
+
+    private Instant instant(int i) throws SQLException {
+        try {
+            OffsetDateTime v = result.getObject(i, OffsetDateTime.class);
+            return v == null ? null : v.toInstant();
+        } catch (SQLException | RuntimeException | LinkageError e) {
+            Timestamp v = result.getTimestamp(i);
+            return v == null ? null : v.toInstant();
+        }
+    }
+}
