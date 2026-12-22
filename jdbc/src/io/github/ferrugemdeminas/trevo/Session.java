@@ -233,6 +233,16 @@ final class Session {
         forgetMetadata();
     }
 
+    /** Adds it to a configuration file, with the password encrypted. */
+    void saveSource(String path, String name, Map<String, String> options) throws SQLException {
+        check();
+        wire.call(Wire.SAVE_SOURCE, out -> {
+            Wire.put(out, path);
+            Wire.put(out, name);
+            Wire.put(out, options);
+        });
+    }
+
     public void putSource(String name, String url) throws SQLException {
         putSource(name, Map.of("url", url));
     }

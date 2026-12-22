@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class Wire {
     static final int OPEN = 1, METADATA = 2, EXECUTE = 3, FETCH = 4, CLOSE = 5, CANCEL = 6, USE = 7,
             PUT_SOURCE = 8, REMOVE_SOURCE = 9, REFRESH = 10, PUT_TABLE = 11, REMOVE_TABLE = 12,
-            PLAN = 13, PROGRESS = 14, RESET = 15;
+            PLAN = 13, PROGRESS = 14, RESET = 15, SAVE_SOURCE = 16;
 
     interface Body {
         void write(DataOutputStream out) throws IOException;
@@ -44,24 +44,29 @@ final class Wire {
     private final Map<Integer, CompletableFuture<DataInputStream>> waiting = new ConcurrentHashMap<>();
     private final AtomicInteger ids = new AtomicInteger();
     private final StringBuffer log = new StringBuffer();
+    private final Thread logging;
     private volatile boolean ended;
 
     Wire(String engine) throws SQLException {
         try {
             String program = engine != null ? engine : extract().toString();
             ProcessBuilder builder = new ProcessBuilder(program, "serve");
-            // For the sources that need a JDBC driver, which run in this same Java.
-            Map<String, String> env = builder.environment();
-            env.putIfAbsent("TREVO_JAVA", Path.of(System.getProperty("java.home"), "bin", "java").toString());
-            String jar = jar();
-            if (jar != null) env.putIfAbsent("TREVO_JAR", jar);
+            prepare(builder);
             process = builder.start();
         } catch (IOException e) {
             throw new SQLNonTransientConnectionException("Can't start the Trevo engine: " + e.getMessage(), "08001", e);
         }
         out = new DataOutputStream(new BufferedOutputStream(process.getOutputStream()));
-        daemon("trevo-log", this::readLog);
+        logging = daemon("trevo-log", this::readLog);
         daemon("trevo-answers", this::readAnswers);
+    }
+
+    /** For the sources that need a JDBC driver, which run in this same Java. */
+    static void prepare(ProcessBuilder builder) {
+        Map<String, String> env = builder.environment();
+        env.putIfAbsent("TREVO_JAVA", Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        String jar = jar();
+        if (jar != null) env.putIfAbsent("TREVO_JAR", jar);
     }
 
     /** Where this class came from. */
@@ -74,10 +79,11 @@ final class Wire {
         }
     }
 
-    private static void daemon(String name, Runnable work) {
+    private static Thread daemon(String name, Runnable work) {
         Thread thread = new Thread(work, name);
         thread.setDaemon(true);
         thread.start();
+        return thread;
     }
 
     private void readLog() {
@@ -164,7 +170,15 @@ final class Wire {
     }
 
     private SQLException gone() {
+        try {
+            // Its last words may still be on the way.
+            logging.join(1000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         String why = log.toString().trim();
+        // Nobody closes it before the driver does, so 0 is no news.
+        if (why.isEmpty() && !process.isAlive() && process.exitValue() != 0) why = "exit code " + process.exitValue();
         return new SQLNonTransientConnectionException("The Trevo engine stopped" + (why.isEmpty() ? "" : ": " + why), "08006");
     }
 
@@ -222,7 +236,15 @@ final class Wire {
     }
 
     /** Copies the engine out of the JAR, once per version. */
-    private static Path extract() throws IOException {
+    static synchronized Path extract() throws IOException {
+        // Checked once by each program, unless somebody cleans the cache meanwhile.
+        if (extracted == null || !Files.isRegularFile(extracted)) extracted = unpack();
+        return extracted;
+    }
+
+    private static Path extracted;
+
+    private static Path unpack() throws IOException {
         String platform = platform();
         String file = platform.startsWith("windows") ? "trevo.exe" : "trevo";
         byte[] program;

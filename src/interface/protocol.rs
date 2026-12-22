@@ -16,6 +16,7 @@ use futures::{FutureExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 
+use super::setup;
 use crate::application::catalog::{HOME, KEPT};
 use crate::application::engine::{message, Engine, Options, Outcome, Watch};
 use crate::application::estimates::Step;
@@ -48,6 +49,8 @@ mod op {
     pub const PROGRESS: u8 = 14;
     /// As the session was when it opened.
     pub const RESET: u8 = 15;
+    /// Writes one more source in a configuration file.
+    pub const SAVE_SOURCE: u8 = 16;
 }
 
 struct Cursor {
@@ -268,6 +271,10 @@ impl Server {
             }
             op::REMOVE_SOURCE => out.push(self.engine().await?.remove_source(&r.str()?) as u8),
             op::REFRESH => self.engine().await?.refresh(&r.str()?).await?,
+            op::SAVE_SOURCE => {
+                let (path, name) = (r.str()?, r.str()?);
+                setup::add(&path, &name, &r.pairs()?)?;
+            }
             op::RESET => {
                 self.arriving.lock().unwrap().clear();
                 self.engine().await?.reset();

@@ -41,6 +41,11 @@ final class Shim implements InvocationHandler {
         return type.cast(Proxy.newProxyInstance(Shim.class.getClassLoader(), new Class<?>[] {type}, new Shim(target, lenient)));
     }
 
+    /** The object behind a proxy made here. */
+    static Object target(Object proxy) {
+        return ((Shim) Proxy.getInvocationHandler(proxy)).target;
+    }
+
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         if (method.getDeclaringClass() == Object.class) {

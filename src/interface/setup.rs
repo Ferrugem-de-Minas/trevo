@@ -53,29 +53,27 @@ fn quoted(text: &str) -> String {
     toml::Value::String(text.into()).to_string()
 }
 
-/// One `[sources.name]` of the file, from the answers.
-fn section() -> Result<(String, String), String> {
+/// The name of a source and its options, from the answers.
+fn asked() -> Result<(String, Vec<(String, String)>), String> {
     let name = ask("Name of the database in the queries, such as sales", "")?;
     for (i, (kind, ..)) in KINDS.iter().enumerate() {
         eprintln!("  {} {kind}", i + 1);
     }
     let kind = ask("Which kind", "1")?.parse::<usize>().ok().and_then(|n| KINDS.get(n.wrapping_sub(1)));
     let (_, scheme, port) = *kind.ok_or("there is no such number")?;
-    let mut lines = vec![format!("[sources.{name}]")];
+    let mut options = vec![];
+    let mut add = |name: &str, value: String| options.push((name.to_string(), value));
     let mut user = String::new();
     match scheme {
-        "sqlite" => lines.push(format!("url = {}", quoted(&format!("sqlite:{}", ask("Path of the file", "")?)))),
-        "file" => {
-            lines.push(format!("url = {}", quoted(&format!("file:{}", ask("Path of the file, or of a folder with them", "")?))))
-        }
+        "sqlite" => add("url", format!("sqlite:{}", ask("Path of the file", "")?)),
+        "file" => add("url", format!("file:{}", ask("Path of the file, or of a folder with them", "")?)),
         "odbc" => {
-            let text = ask("Connection string, such as DSN=name or Driver={...};Server=...", "")?;
-            lines.push(format!("url = {}", quoted(&format!("odbc:{text}"))));
+            add("url", format!("odbc:{}", ask("Connection string, such as DSN=name or Driver={...};Server=...", "")?));
             user = ask("User", "")?;
         }
         "jdbc" => {
-            lines.push(format!("url = {}", quoted(&ask("JDBC URL", "")?)));
-            lines.push(format!("driver = {}", quoted(&ask("Path of the JAR of the driver", "")?)));
+            add("url", ask("JDBC URL", "")?);
+            add("driver", ask("Path of the JAR of the driver", "")?);
             user = ask("User", "")?;
         }
         _ => {
@@ -86,18 +84,56 @@ fn section() -> Result<(String, String), String> {
                 _ => utf8_percent_encode(&ask("Database", "")?, NON_ALPHANUMERIC).to_string(),
             };
             let options = if scheme == "mongodb" { "?authSource=admin" } else { "" };
-            lines.push(format!("url = {}", quoted(&format!("{scheme}://{host}:{port}/{database}{options}"))));
+            add("url", format!("{scheme}://{host}:{port}/{database}{options}"));
             user = ask("User", "")?;
         }
     }
     if !user.is_empty() {
-        lines.push(format!("user = {}", quoted(&user)));
-        lines.push(format!("password = {}", quoted(&secrets::hide(&password("Password (it is saved encrypted)")?)?)));
+        add("user", user);
+        add("password", password("Password (it is saved encrypted)")?);
     }
     if !matches!(scheme, "mongodb" | "splunk" | "servicenow" | "file") && yes("Allow INSERT, UPDATE and DELETE in it?")? {
-        lines.push("writable = true".into());
+        add("writable", "true".into());
     }
-    Ok((name, lines.join("\n") + "\n"))
+    Ok((name, options))
+}
+
+/// One `[sources.name]` of the file. The password is encrypted, unless it comes from a variable.
+fn section(name: &str, options: &[(String, String)]) -> Result<String, String> {
+    let mut lines = vec![format!("[sources.{name}]")];
+    for (option, value) in options {
+        let value = match option.as_str() {
+            "password" if !value.is_empty() && !value.contains("${") => quoted(&secrets::hide(value)?),
+            "writable" => value.clone(),
+            "driver" | "include" | "exclude" if value.contains(',') => {
+                format!("[{}]", value.split(',').map(|v| quoted(v.trim())).collect::<Vec<_>>().join(", "))
+            }
+            _ => quoted(value),
+        };
+        let option = match option.strip_prefix("properties.") {
+            Some(property) => format!("properties.{}", quoted(property)),
+            None => option.clone(),
+        };
+        lines.push(format!("{option} = {value}"));
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
+/// The file with one more source, or why it can't be. A file that doesn't exist is an empty one.
+pub fn add(path: &str, name: &str, options: &[(String, String)]) -> Result<(), String> {
+    let text = existing(path)?;
+    let section = section(name, options)?;
+    let new = if text.trim().is_empty() { section } else { format!("{}\n\n{section}", text.trim_end()) };
+    Config::from_toml(&new)?;
+    save(path, &new).map_err(|e| format!("can't write {path}: {e}"))
+}
+
+fn existing(path: &str) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("can't read {path}: {e}")),
+    }
 }
 
 /// How many tables it has.
@@ -107,18 +143,14 @@ async fn attempt(name: &str, section: &str) -> Result<usize, String> {
 }
 
 pub async fn run(path: &str) -> Result<(), String> {
-    let mut text = match std::fs::read_to_string(path) {
-        Ok(text) => {
-            Config::from_toml(&text).map_err(|e| format!("{path}: {e}"))?;
-            eprintln!("Adding databases to {path}.");
-            text
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("can't read {path}: {e}")),
-    };
+    let text = existing(path)?;
+    if !text.trim().is_empty() {
+        Config::from_toml(&text).map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("Adding databases to {path}.");
+    }
     loop {
-        let (name, section) = section()?;
-        let keep = match attempt(&name, &section).await {
+        let (name, options) = asked()?;
+        let keep = match attempt(&name, &section(&name, &options)?).await {
             Ok(tables) => {
                 eprintln!("Connected: {tables} tables.");
                 true
@@ -129,13 +161,8 @@ pub async fn run(path: &str) -> Result<(), String> {
             }
         };
         if keep {
-            let new = if text.is_empty() { section } else { format!("{}\n\n{section}", text.trim_end()) };
-            match Config::from_toml(&new) {
-                Ok(_) => {
-                    save(path, &new).map_err(|e| format!("can't write {path}: {e}"))?;
-                    text = new;
-                    eprintln!("Saved in {path}.");
-                }
+            match add(path, &name, &options) {
+                Ok(()) => eprintln!("Saved in {path}."),
                 Err(e) => eprintln!("Not saved: {e}"),
             }
         }

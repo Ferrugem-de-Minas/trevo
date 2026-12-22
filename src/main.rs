@@ -4,12 +4,13 @@ use datafusion::arrow::util::pretty::pretty_format_batches;
 use futures::StreamExt;
 use trevo::application::engine::{self, Engine, Outcome};
 use trevo::infrastructure::{config::Config, secrets, sources};
-use trevo::interface::{protocol, setup};
+use trevo::interface::{demo, protocol, setup};
 
 const USAGE: &str = "Trevo: one SQL query across several databases
 
   trevo init <config.toml>          ask about your databases and write the file, or add to it
   trevo query <config.toml> <sql>   run a statement and print the result
+  trevo demo <folder>               create small databases to try Trevo with, and their file
   trevo encrypt                     encrypt a password, to paste it in the file
   trevo serve                       talk to the JDBC driver over stdin and stdout
   trevo --version";
@@ -24,6 +25,7 @@ async fn main() -> ExitCode {
         ["serve"] => protocol::serve(tokio::io::stdin(), tokio::io::stdout()).await.map_err(|e| e.to_string()),
         ["init", path] => setup::run(path).await,
         ["query", config, sql] => query(config, sql).await,
+        ["demo", folder] => demo::create(folder).await.map(|path| println!("{path}")),
         ["encrypt"] => setup::password("Password").and_then(|p| secrets::hide(&p)).map(|text| println!("{text}")),
         ["--version"] => {
             println!("trevo {}", env!("CARGO_PKG_VERSION"));

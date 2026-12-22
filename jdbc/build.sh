@@ -20,7 +20,7 @@ mkdir -p dist/classes/META-INF
 cp LICENSE NOTICE dist/classes/META-INF/
 "$(command -v python3 || command -v python)" jdbc/licenses.py > dist/classes/META-INF/THIRD_PARTY_LICENSES.txt
 cp -r dist/native dist/classes/native
-printf 'Implementation-Title: Trevo JDBC\nImplementation-Version: %s\n' "$version" > dist/manifest.txt
+printf 'Implementation-Title: Trevo JDBC\nImplementation-Version: %s\nMain-Class: io.github.ferrugemdeminas.trevo.Main\n' "$version" > dist/manifest.txt
 jar --create --file "dist/trevo-jdbc-$version.jar" --manifest dist/manifest.txt -C dist/classes .
 rm -rf dist/classes dist/sources.txt dist/manifest.txt
 ls -l "dist/trevo-jdbc-$version.jar"
