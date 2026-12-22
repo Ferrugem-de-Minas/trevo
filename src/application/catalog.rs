@@ -23,7 +23,7 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
 
-use super::filters::translate;
+use super::filters::{Translator, Trust};
 use super::ports::Source;
 use crate::domain::types::{arrow_schema, at, ColType, Column, Mapping, Table};
 
@@ -105,7 +105,9 @@ impl SchemaProvider for RemoteSchema {
             schema: arrow_schema(&table.columns),
             columns: table.columns.clone().into(),
             origin: self.member.name.clone(),
+            rows: table.rows,
             table: Some(table.clone()),
+            depth: 0,
             from,
             source,
         })))
@@ -119,15 +121,19 @@ impl SchemaProvider for RemoteSchema {
     }
 }
 
-/// A table, or the query given to `remote()`.
+/// A table, the query given to `remote()`, or one that Trevo composed (`federation`).
 #[derive(Debug)]
 pub struct RemoteTable {
-    origin: String,
-    source: Arc<dyn Source>,
-    from: String,
-    columns: Arc<[Column]>,
-    schema: SchemaRef,
-    table: Option<Arc<Table>>,
+    pub origin: String,
+    pub source: Arc<dyn Source>,
+    /// What goes after FROM.
+    pub from: String,
+    pub columns: Arc<[Column]>,
+    pub schema: SchemaRef,
+    pub table: Option<Arc<Table>>,
+    pub rows: Option<u64>,
+    /// How many queries Trevo already nested in `from`.
+    pub depth: usize,
 }
 
 #[async_trait]
@@ -155,9 +161,8 @@ impl TableProvider for RemoteTable {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let picked: Vec<usize> = projection.map_or_else(|| (0..self.columns.len()).collect(), <[usize]>::to_vec);
         let rows = match &self.table {
-            Some(t) if t.rows.is_some() => t.rows,
-            Some(t) => self.source.estimate_rows(t).await,
-            None => None,
+            Some(t) if self.rows.is_none() => self.source.estimate_rows(t).await,
+            _ => self.rows,
         };
         let schema = Arc::new(self.schema.project(&picked)?);
         Ok(Arc::new(RemoteExec {
@@ -205,19 +210,18 @@ impl RemoteExec {
             self.columns
                 .iter()
                 .enumerate()
-                .map(|(i, c)| format!("{} AS c{i}", at(&c.map.select, &q.quote(&c.name))))
+                .map(|(i, c)| format!("{} AS trevo_{i}", at(&c.map.select, &q.quote(&c.name))))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let columns: Vec<&Column> = self.columns.iter().collect();
-        let filters: Vec<String> = self.filters.iter().filter_map(|f| translate(f, &columns, q)).collect();
-        let mut sql = format!("SELECT {select} FROM {}", self.from);
+        let sieve = Translator { columns: &self.columns, dialect: q, trust: Trust::Sieve };
+        let filters: Vec<String> = self.filters.iter().filter_map(|f| sieve.condition(f)).collect();
+        let (top, end) = self.limit.map(|n| q.limit(n)).unwrap_or_default();
+        let mut sql = format!("SELECT {top}{select} FROM {}", self.from);
         if !filters.is_empty() {
             sql.push_str(&format!(" WHERE {}", filters.join(" AND ")));
         }
-        if let Some(limit) = self.limit {
-            sql.push_str(&format!(" LIMIT {limit}"));
-        }
+        sql.push_str(&end);
         sql
     }
 }
@@ -375,10 +379,12 @@ impl TableFunctionImpl for RemoteFunction {
             origin: name.clone(),
             // On its own lines, in case the query ends in a comment. As a
             // subquery, it can't be anything other than a SELECT.
-            from: format!("(\n{sql}\n) AS trevo_q"),
+            from: format!("(\n{sql}\n) trevo_q"),
             schema: arrow_schema(&columns),
             columns: columns.into(),
             table: None,
+            rows: None,
+            depth: 0,
             source,
         }))
     }

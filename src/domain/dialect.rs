@@ -1,5 +1,7 @@
 //! The differences between the SQL of each database.
 
+use super::types::{ColType, Filter, Key, Mapping, X};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     Postgres,
@@ -68,6 +70,50 @@ impl Dialect {
             // The driver is told to stop instead.
             Dialect::Unknown | Dialect::Documents => Default::default(),
             _ => (String::new(), format!(" LIMIT {n}")),
+        }
+    }
+
+    /// What an aggregation gives back: a value that has no declared column.
+    pub fn result(self, ty: ColType) -> Option<Mapping> {
+        let select = match (self, ty) {
+            (Dialect::Postgres, ColType::Int64) => format!("{X}::int8"),
+            (Dialect::Postgres, ColType::Float64) => format!("{X}::float8"),
+            (Dialect::Postgres, ColType::Decimal(..)) => format!("{X}::text"),
+            (Dialect::Mysql, ColType::Int64) => format!("CAST({X} AS SIGNED)"),
+            (Dialect::Mysql, ColType::Float64) => format!("({X} + 0e0)"),
+            (Dialect::Mysql, ColType::Decimal(..)) => format!("CONVERT({X} USING utf8mb4)"),
+            (Dialect::Clickhouse, ColType::Int64) => format!("toInt64({X})"),
+            (_, ColType::Int64 | ColType::Float64 | ColType::Decimal(..)) => X.to_string(),
+            _ => return None,
+        };
+        let filter = if ty == ColType::Float64 { Filter::No } else { Filter::Expr(X.into()) };
+        let key = if ty == ColType::Float64 { None } else { Key::plain() };
+        Some(Mapping::new(ty, &select, filter, key))
+    }
+
+    /// An aggregate function over `arg`, in a form that gives what Trevo would.
+    /// `ty` is the type of the argument.
+    pub fn aggregate(self, name: &str, arg: &str, ty: ColType) -> Option<String> {
+        let integer = matches!(ty, ColType::Int16 | ColType::Int32 | ColType::Int64);
+        // Without rows, ClickHouse gives 0 instead of NULL.
+        let or_null = if self == Dialect::Clickhouse { "OrNull" } else { "" };
+        match name {
+            "min" | "max" => Some(format!("{name}{or_null}({arg})")),
+            "sum" => match self {
+                // MySQL would silently cut a sum that doesn't fit.
+                Dialect::Mysql if ty == ColType::Int64 => None,
+                Dialect::SqlServer if integer => Some(format!("sum(CAST({arg} AS bigint))")),
+                _ => Some(format!("sum{or_null}({arg})")),
+            },
+            "avg" if integer || ty == ColType::Float64 => Some(match self {
+                Dialect::Postgres => format!("avg({arg})"),
+                Dialect::Mysql => format!("avg({arg} + 0e0)"),
+                Dialect::Clickhouse => format!("avgOrNull({arg})"),
+                Dialect::SqlServer => format!("avg(CAST({arg} AS float))"),
+                Dialect::Oracle => format!("avg(CAST({arg} AS binary_double))"),
+                _ => format!("avg(CAST({arg} AS double precision))"),
+            }),
+            _ => None,
         }
     }
 

@@ -16,6 +16,14 @@ pub struct Config {
     /// instead of taking the whole computer down.
     #[serde(default = "default_memory")]
     pub memory_limit_mb: usize,
+    /// False makes Trevo do every join and aggregation itself: less work for the
+    /// databases, more data over the network.
+    #[serde(default = "yes")]
+    pub run_at_source: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_memory() -> usize {
@@ -37,7 +45,7 @@ impl Config {
             check_name(name)?;
             *url = expand(url, &env).map_err(|e| format!("source {name}: {e}"))?;
         }
-        Ok(Settings { sources: self.sources, memory_limit_mb: self.memory_limit_mb })
+        Ok(Settings { sources: self.sources, memory_limit_mb: self.memory_limit_mb, run_at_source: self.run_at_source })
     }
 }
 
@@ -78,7 +86,7 @@ mod tests {
     use super::*;
 
     fn config(name: &str, url: &str) -> Config {
-        Config { sources: [(name.to_string(), url.to_string())].into(), memory_limit_mb: 1 }
+        Config { sources: [(name.to_string(), url.to_string())].into(), memory_limit_mb: 1, run_at_source: true }
     }
 
     #[test]

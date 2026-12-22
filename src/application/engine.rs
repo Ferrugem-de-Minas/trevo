@@ -6,11 +6,13 @@ use std::sync::Arc;
 use datafusion::common::ScalarValue;
 use datafusion::error::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
 use super::catalog::{Catalog, Member, Members, RemoteFunction};
+use super::federation::RunAtSource;
 use super::ports::{Connect, Settings, Source};
 
 /// The catalog where `source.table` is looked up.
@@ -53,7 +55,9 @@ impl Engine {
             .with_memory_limit(config.memory_limit_mb.saturating_mul(1024 * 1024), 1.0)
             .build_arc()
             .map_err(message)?;
-        let ctx = SessionContext::new_with_config_rt(session, runtime);
+        let state = SessionStateBuilder::new().with_config(session).with_runtime_env(runtime).with_default_features();
+        let state = if config.run_at_source { state.with_optimizer_rule(Arc::new(RunAtSource)) } else { state };
+        let ctx = SessionContext::new_with_state(state.build());
         ctx.register_catalog(HOME, Arc::new(Catalog { member: None, members: members.clone() }));
         for (name, member) in members.iter() {
             ctx.register_catalog(name, Arc::new(Catalog { member: Some(member.clone()), members: members.clone() }));

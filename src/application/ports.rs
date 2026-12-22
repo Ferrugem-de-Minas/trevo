@@ -20,6 +20,8 @@ pub struct Settings {
     /// Source name -> connection URL.
     pub sources: BTreeMap<String, String>,
     pub memory_limit_mb: usize,
+    /// Whether joins and aggregations over a single source may run there.
+    pub run_at_source: bool,
 }
 
 /// Finds the adapter for a URL.

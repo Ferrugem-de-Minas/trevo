@@ -1,18 +1,22 @@
-//! Translates filters into the SQL of the remote database.
+//! Translates conditions into the SQL of the remote database.
 //!
-//! The result is only a first sieve: Trevo filters again. So a translation may
-//! let extra rows through, but must never lose one. Whatever can't promise that
-//! (text ranges depend on the collation, `<>` on case sensitivity) stays here.
+//! There are two degrees of trust. A `Sieve` is applied again by Trevo, so it may
+//! let extra rows through but must never lose one. An `Exact` condition runs
+//! only in the database, under a join or an aggregation, and must mean precisely
+//! what it means here. Whatever can't promise that (text ranges depend on the
+//! collation, for instance) stays in Trevo.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, Column as ColumnExpr, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
+    BinaryExpr, CastExpr, Column as ColumnExpr, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
+    Literal, NotExpr,
 };
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 
 use crate::domain::dialect::Dialect;
 use crate::domain::literal::{comparable, is_uuid};
@@ -20,51 +24,110 @@ use crate::domain::types::{at, ColType, Column, Filter};
 
 const MAX_LIST_BYTES: usize = 512 * 1024;
 
-/// `None` when nothing in the expression can be sent.
-pub fn translate(expr: &Arc<dyn PhysicalExpr>, columns: &[&Column], dialect: Dialect) -> Option<String> {
-    let expr = expr.as_ref();
-    if let Some(dynamic) = expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
-        // Filled in by a join once it has read its smaller side. Until then it
-        // is `true`, which translates to nothing.
-        return translate(&dynamic.current().ok()?, columns, dialect);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    Sieve,
+    Exact,
+}
+
+pub struct Translator<'a> {
+    pub columns: &'a [Column],
+    pub dialect: Dialect,
+    pub trust: Trust,
+}
+
+/// Something that can be compared, already in the SQL of the database.
+struct Operand {
+    sql: String,
+    ty: ColType,
+    /// Only a valid UUID may be compared with it.
+    uuid: bool,
+    /// Equal there is equal here.
+    exact: bool,
+    /// Compares bytes instead of characters.
+    bytes: bool,
+}
+
+impl Translator<'_> {
+    /// `None` when the condition can't be sent.
+    pub fn condition(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
+        let e = expr.as_ref();
+        if let Some(dynamic) = e.downcast_ref::<DynamicFilterPhysicalExpr>() {
+            // Filled in by a join once it has read its smaller side. Until then it
+            // is `true`, which translates to nothing.
+            return self.condition(&dynamic.current().ok()?);
+        }
+        if let Some(b) = e.downcast_ref::<BinaryExpr>() {
+            return self.binary(b);
+        }
+        if let Some(list) = e.downcast_ref::<InListExpr>() {
+            return self.list(list);
+        }
+        if let Some(e) = e.downcast_ref::<IsNotNullExpr>() {
+            let c = self.column(e.arg())?;
+            let ok = self.trust == Trust::Sieve || c.map.null_filter;
+            return ok.then(|| format!("{} IS NOT NULL", self.dialect.quote(&c.name)));
+        }
+        if let Some(e) = e.downcast_ref::<IsNullExpr>() {
+            let c = self.column(e.arg())?;
+            return c.map.null_filter.then(|| format!("{} IS NULL", self.dialect.quote(&c.name)));
+        }
+        if let Some(e) = e.downcast_ref::<NotExpr>() {
+            // The opposite of "maybe too many" is "maybe too few".
+            let exact = Translator { trust: Trust::Exact, ..*self };
+            return exact.condition(e.arg()).map(|c| format!("(NOT ({c}))"));
+        }
+        if let Some(e) = e.downcast_ref::<LikeExpr>() {
+            return self.like(e);
+        }
+        // A bare boolean column.
+        let bare = self.operand(expr).filter(|o| o.ty == ColType::Bool)?;
+        self.compare(&bare, Operator::Eq, &ScalarValue::Boolean(Some(true)))
     }
-    if let Some(b) = expr.downcast_ref::<BinaryExpr>() {
-        return match b.op() {
-            Operator::And => match (translate(b.left(), columns, dialect), translate(b.right(), columns, dialect)) {
-                (Some(l), Some(r)) => Some(format!("{l} AND {r}")),
-                (one, other) => one.or(other),
+
+    fn binary(&self, b: &BinaryExpr) -> Option<String> {
+        match b.op() {
+            Operator::And => match (self.condition(b.left()), self.condition(b.right())) {
+                (Some(l), Some(r)) => Some(format!("({l} AND {r})")),
+                (one, other) if self.trust == Trust::Sieve => one.or(other),
+                _ => None,
             },
             // Each side may let extra rows through, but both need a translation.
-            Operator::Or => {
-                Some(format!("({} OR {})", translate(b.left(), columns, dialect)?, translate(b.right(), columns, dialect)?))
-            }
-            op => {
-                if let (Some(c), Some(v)) = (column(b.left(), columns), literal(b.right())) {
-                    comparison(c, *op, v, dialect)
-                } else if let (Some(v), Some(c)) = (literal(b.left()), column(b.right(), columns)) {
-                    comparison(c, op.swap()?, v, dialect)
-                } else {
-                    None
+            Operator::Or => Some(format!("({} OR {})", self.condition(b.left())?, self.condition(b.right())?)),
+            op => match (literal(b.left()), literal(b.right())) {
+                (None, Some(v)) => self.compare(&self.operand(b.left())?, *op, v),
+                (Some(v), None) => self.compare(&self.operand(b.right())?, op.swap()?, v),
+                (None, None) => {
+                    let (l, r) = (self.operand(b.left())?, self.operand(b.right())?);
+                    // Trevo compares floats bit by bit, which `exact` already leaves out.
+                    let same = l.exact && r.exact && l.ty == r.ty && l.uuid == r.uuid && l.bytes == r.bytes;
+                    (same && !(op_is_range(*op) && l.ty == ColType::Text))
+                        .then(|| Some(format!("{} {} {}", l.sql, sign(*op)?, r.sql)))?
                 }
-            }
-        };
+                _ => None,
+            },
+        }
     }
-    if let Some(list) = expr.downcast_ref::<InListExpr>() {
-        let c = column(list.expr(), columns)?;
-        if list.negated() || list.is_empty() {
+
+    fn list(&self, list: &InListExpr) -> Option<String> {
+        let exact = self.trust == Trust::Exact;
+        if list.is_empty() || (list.negated() && !exact) {
             return None;
         }
-        let (sql, uuid) = filter_expr(c, dialect)?;
+        let operand = self.operand(list.expr())?;
         // A join lists the key of each row it read, repeated or not.
         let mut values = BTreeSet::new();
         let mut bytes = 0;
         for item in list.list() {
             let value = literal(item)?;
-            // NULL never matches, with or without the others.
+            // NULL never matches, with or without the others, but it matters under a NOT.
             if value.is_null() {
+                if exact {
+                    return None;
+                }
                 continue;
             }
-            let value = render(value, c, uuid, dialect)?;
+            let value = self.render(&operand, value)?;
             bytes += value.len() + 2;
             if bytes > MAX_LIST_BYTES {
                 return None;
@@ -72,67 +135,163 @@ pub fn translate(expr: &Arc<dyn PhysicalExpr>, columns: &[&Column], dialect: Dia
             values.insert(value);
         }
         let values: Vec<_> = values.into_iter().collect();
-        return (!values.is_empty()).then(|| format!("{sql} IN ({})", values.join(", ")));
+        let not = if list.negated() { "NOT " } else { "" };
+        let chunks = values.chunks(self.dialect.max_list().min(values.len().max(1)));
+        // In a plain list, ClickHouse refuses a decimal for a UInt64 and a DateTime64 for a DateTime.
+        let subquery = self.dialect == Dialect::Clickhouse && matches!(operand.ty, ColType::Decimal(..) | ColType::TimestampTz);
+        let parts: Vec<_> = chunks
+            .map(|c| match subquery {
+                true => format!("{} {not}IN (SELECT arrayJoin([{}]))", operand.sql, c.join(", ")),
+                false => format!("{} {not}IN ({})", operand.sql, c.join(", ")),
+            })
+            .collect();
+        let glue = if list.negated() { " AND " } else { " OR " };
+        match parts.len() {
+            0 => None,
+            1 => parts.into_iter().next(),
+            _ => Some(format!("({})", parts.join(glue))),
+        }
     }
-    if let Some(e) = expr.downcast_ref::<IsNotNullExpr>() {
-        return Some(format!("{} IS NOT NULL", dialect.quote(&column(e.arg(), columns)?.name)));
-    }
-    if let Some(e) = expr.downcast_ref::<IsNullExpr>() {
-        let c = column(e.arg(), columns)?;
-        return c.map.null_filter.then(|| format!("{} IS NULL", dialect.quote(&c.name)));
-    }
-    // A bare boolean column.
-    if let Some(c) = expr.downcast_ref::<ColumnExpr>().and_then(|e| columns.get(e.index())) {
-        return comparison(c, Operator::Eq, &ScalarValue::Boolean(Some(true)), dialect);
-    }
-    None
-}
 
-fn column<'a>(expr: &Arc<dyn PhysicalExpr>, columns: &[&'a Column]) -> Option<&'a Column> {
-    columns.get(expr.downcast_ref::<ColumnExpr>()?.index()).copied()
+    /// Only as a sieve: the databases ignore case more often than Trevo does, never less.
+    fn like(&self, e: &LikeExpr) -> Option<String> {
+        use Dialect::*;
+        let known = matches!(self.dialect, Postgres | Mysql | Sqlite | Clickhouse);
+        if self.trust == Trust::Exact || !known || e.negated() || e.case_insensitive() {
+            return None;
+        }
+        let c = self.column(e.expr()).filter(|c| c.map.filter != Filter::No && !matches!(c.map.filter, Filter::Uuid(_)))?;
+        let pattern = literal(e.pattern())?.try_as_str()??;
+        // The escape character is not the same everywhere.
+        let plain = c.ty() == ColType::Text && !pattern.contains(['\\', '\0']);
+        // SQLite would convert a number that is not text.
+        plain.then(|| format!("{} LIKE {}", self.dialect.quote(&c.name), self.dialect.string(pattern)))
+    }
+
+    fn column(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
+        self.columns.get(expr.downcast_ref::<ColumnExpr>()?.index())
+    }
+
+    fn operand(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Operand> {
+        use Dialect::*;
+        if let Some(c) = self.column(expr) {
+            let quoted = self.dialect.quote(&c.name);
+            let uuid = matches!(c.map.filter, Filter::Uuid(_));
+            return match (&c.map.key, &c.map.filter, self.trust) {
+                (Some(key), _, Trust::Exact) => {
+                    let bytes = key.expr != crate::domain::types::X;
+                    Some(Operand { sql: at(&key.expr, &quoted), ty: c.ty(), uuid, exact: true, bytes })
+                }
+                (_, _, Trust::Exact) | (_, Filter::No, _) => None,
+                (key, Filter::Expr(sql) | Filter::Uuid(sql), Trust::Sieve) => {
+                    let exact = key.as_ref().is_some_and(|k| k.expr == *sql);
+                    Some(Operand { sql: at(sql, &quoted), ty: c.ty(), uuid, exact, bytes: false })
+                }
+            };
+        }
+        // A wider integer holds the same value.
+        if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+            let inner = self.operand(cast.expr())?;
+            let to = ColType::from_arrow(cast.cast_type());
+            let wider =
+                matches!((inner.ty, to), (ColType::Int16, ColType::Int32 | ColType::Int64) | (ColType::Int32, ColType::Int64))
+                    && matches!(cast.cast_type(), DataType::Int32 | DataType::Int64);
+            return wider.then_some(Operand { ty: to, ..inner });
+        }
+        let call = expr.downcast_ref::<ScalarFunctionExpr>()?;
+        match (call.name(), call.args()) {
+            ("abs", [arg]) => {
+                let inner = self.operand(arg)?;
+                let number = matches!(inner.ty, ColType::Int32 | ColType::Int64 | ColType::Decimal(..));
+                (number && self.dialect != Unknown).then(|| Operand { sql: format!("abs({})", inner.sql), ..inner })
+            }
+            ("character_length" | "length" | "char_length", [arg]) => {
+                let c = self
+                    .column(arg)
+                    .filter(|c| c.map.key.is_some() && c.map.filter == Filter::Expr(crate::domain::types::X.into()))?;
+                let function = match self.dialect {
+                    Postgres | Ansi => "length",
+                    Mysql => "char_length",
+                    Clickhouse => "lengthUTF8",
+                    _ => return None,
+                };
+                let sql = format!("{function}({})", self.dialect.quote(&c.name));
+                (c.ty() == ColType::Text).then_some(Operand { sql, ty: ColType::Int32, uuid: false, exact: true, bytes: false })
+            }
+            ("date_part", [part, arg]) => {
+                let part = literal(part)?.try_as_str()??.to_lowercase();
+                let inner = self.operand(arg)?;
+                let known = matches!(part.as_str(), "year" | "month" | "day");
+                // With a time zone, the day depends on the session.
+                if !known || !matches!(inner.ty, ColType::Date | ColType::Timestamp) {
+                    return None;
+                }
+                let sql = match self.dialect {
+                    Postgres | Mysql | Oracle | Ansi => format!("extract({part} from {})", inner.sql),
+                    Clickhouse if part == "day" => format!("toDayOfMonth({})", inner.sql),
+                    Clickhouse if part == "month" => format!("toMonth({})", inner.sql),
+                    Clickhouse => format!("toYear({})", inner.sql),
+                    SqlServer => format!("datepart({part}, {})", inner.sql),
+                    _ => return None,
+                };
+                Some(Operand { sql, ty: ColType::Int32, ..inner })
+            }
+            _ => None,
+        }
+    }
+
+    fn compare(&self, operand: &Operand, op: Operator, value: &ScalarValue) -> Option<String> {
+        let exact = self.trust == Trust::Exact;
+        let equality = op == Operator::Eq || (op == Operator::NotEq && exact);
+        if !equality && matches!(operand.ty, ColType::Text | ColType::Binary | ColType::Bool) {
+            return None;
+        }
+        Some(format!("{} {} {}", operand.sql, sign(op)?, self.render(operand, value)?))
+    }
+
+    /// A constant in the syntax of the database, or `None` if it has the wrong type
+    /// or an ambiguous representation.
+    fn render(&self, operand: &Operand, value: &ScalarValue) -> Option<String> {
+        if !operand.uuid {
+            let plain = comparable(value, operand.ty, self.dialect)?;
+            return match operand.bytes {
+                true => Some(self.dialect.exact_string(value.try_as_str()??)),
+                false => Some(plain),
+            };
+        }
+        let text = value.try_as_str().flatten().filter(|v| is_uuid(v))?;
+        // The database shows it in lowercase, and for Trevo that is another text.
+        if self.trust == Trust::Exact && text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        Some(if self.dialect == Dialect::Clickhouse { format!("toUUID('{text}')") } else { format!("'{text}'") })
+    }
 }
 
 fn literal(expr: &Arc<dyn PhysicalExpr>) -> Option<&ScalarValue> {
     Some(expr.downcast_ref::<Literal>()?.value())
 }
 
-/// What to compare, and whether only UUIDs may be compared with it.
-fn filter_expr(c: &Column, dialect: Dialect) -> Option<(String, bool)> {
-    let column = dialect.quote(&c.name);
-    match &c.map.filter {
-        Filter::No => None,
-        Filter::Expr(sql) => Some((at(sql, &column), false)),
-        Filter::Uuid(sql) => Some((at(sql, &column), true)),
-    }
+fn op_is_range(op: Operator) -> bool {
+    matches!(op, Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq)
 }
 
-fn comparison(c: &Column, op: Operator, value: &ScalarValue, dialect: Dialect) -> Option<String> {
-    let sign = match op {
+fn sign(op: Operator) -> Option<&'static str> {
+    Some(match op {
         Operator::Eq => "=",
-        _ if matches!(c.ty(), ColType::Text | ColType::Binary | ColType::Bool) => return None,
         Operator::NotEq => "<>",
         Operator::Lt => "<",
         Operator::LtEq => "<=",
         Operator::Gt => ">",
         Operator::GtEq => ">=",
         _ => return None,
-    };
-    let (sql, uuid) = filter_expr(c, dialect)?;
-    Some(format!("{sql} {sign} {}", render(value, c, uuid, dialect)?))
-}
-
-fn render(value: &ScalarValue, c: &Column, uuid: bool, dialect: Dialect) -> Option<String> {
-    if !uuid {
-        return comparable(value, c.ty(), dialect);
-    }
-    let text = value.try_as_str().flatten().filter(|v| is_uuid(v))?;
-    Some(if dialect == Dialect::Clickhouse { format!("toUUID('{text}')") } else { format!("'{text}'") })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::types::{Mapping, X};
+    use crate::domain::types::{Key, Mapping, X};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::physical_expr::expressions::{binary, in_list, lit};
 
@@ -158,8 +317,7 @@ mod tests {
     }
 
     fn run(expr: Arc<dyn PhysicalExpr>) -> Option<String> {
-        let (cols, _) = setup();
-        translate(&expr, &cols.iter().collect::<Vec<_>>(), Dialect::Postgres)
+        Translator { columns: &setup().0, dialect: Dialect::Postgres, trust: Trust::Sieve }.condition(&expr)
     }
 
     fn bin(l: Arc<dyn PhysicalExpr>, op: Operator, r: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
@@ -198,5 +356,29 @@ mod tests {
         let list = |negated| in_list(c(0, "id"), vec![lit(1i32), lit(2i32), lit(1i32)], &negated, &schema).unwrap();
         assert_eq!(run(list(false)).unwrap(), "\"id\" IN (1, 2)");
         assert_eq!(run(list(true)), None);
+    }
+
+    #[test]
+    fn exact_needs_everything_and_a_key() {
+        let mut cols = setup().0;
+        let exact = |cols: &[Column], e: &Arc<dyn PhysicalExpr>, dialect| {
+            Translator { columns: cols, dialect, trust: Trust::Exact }.condition(e)
+        };
+        let id = bin(c(0, "id"), Operator::Eq, lit(1i32));
+        let name = bin(c(1, "nome"), Operator::NotEq, lit("a"));
+        assert_eq!(exact(&cols, &id, Dialect::Postgres), None);
+        cols[0].map.key = Key::plain();
+        assert_eq!(exact(&cols, &bin(id.clone(), Operator::And, name.clone()), Dialect::Postgres), None);
+        cols[1].map.key = Key::of(&format!("CAST({X} AS BINARY)"));
+        assert_eq!(
+            exact(&cols, &bin(id, Operator::And, name), Dialect::Mysql).unwrap(),
+            "(`id` = 1 AND CAST(`nome` AS BINARY) <> CAST('a' AS BINARY))"
+        );
+    }
+
+    #[test]
+    fn a_sieve_is_never_negated() {
+        let not: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(bin(c(1, "nome"), Operator::Eq, lit("a"))));
+        assert_eq!(run(not), None);
     }
 }

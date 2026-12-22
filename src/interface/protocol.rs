@@ -147,7 +147,7 @@ impl Server {
                     };
                     let count = r.u32()?;
                     let sources = (0..count).map(|_| Ok((r.str()?, r.str()?))).collect::<Result<_, String>>()?;
-                    Config { sources, memory_limit_mb }.resolve(|name| std::env::var(name).ok())?
+                    Config { sources, memory_limit_mb, run_at_source: true }.resolve(|name| std::env::var(name).ok())?
                 };
                 let engine = Engine::open(&config, &Connector).await?;
                 let failures: Vec<_> =

@@ -13,13 +13,22 @@ use trevo::{
     infrastructure::{config::Config, sources::Connector},
 };
 
+/// The same sources, but every join and aggregation runs in Trevo.
+async fn engine_apart() -> Option<Engine> {
+    configured("run_at_source = false\n", "").await
+}
+
 async fn engine(extra: &str) -> Option<Engine> {
+    configured("", extra).await
+}
+
+async fn configured(before: &str, extra: &str) -> Option<Engine> {
     if std::env::var("TREVO_TEST_DATABASES").is_err() {
         return None;
     }
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = std::fs::read_to_string("dev/trevo.toml").unwrap() + extra;
+    let config = before.to_string() + &std::fs::read_to_string("dev/trevo.toml").unwrap() + extra;
     let engine = Engine::open(&Config::from_toml(&config).unwrap(), &Connector).await.unwrap();
     for m in engine.members.values().filter(|m| m.name != "fora") {
         assert!(m.tables.is_ok(), "{}: {:?}", m.name, m.tables);
@@ -38,9 +47,12 @@ async fn run(e: &Engine, sql: &str, params: Vec<ScalarValue>) -> Result<Vec<Reco
 
 /// Rows as "a|b|c", with NULL as "∅".
 async fn rows(e: &Engine, sql: &str) -> Vec<String> {
-    let batches = run(e, sql, vec![]).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+    text(&run(e, sql, vec![]).await.unwrap_or_else(|err| panic!("{sql}: {err}")))
+}
+
+fn text(batches: &[RecordBatch]) -> Vec<String> {
     let mut out = vec![];
-    for b in &batches {
+    for b in batches {
         for i in 0..b.num_rows() {
             let cell = |c: &Arc<dyn Array>| if c.is_null(i) { "∅".into() } else { array_value_to_string(c, i).unwrap() };
             out.push(b.columns().iter().map(cell).collect::<Vec<_>>().join("|"));
@@ -59,7 +71,7 @@ const TYPES: [&str; 5] = ["vendas.tipos", "crm.tipos", "crm_maria.tipos", "event
 /// changes the result. A LIMIT below the filter keeps it from being sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn sending_filters_never_changes_the_result() {
-    let Some(e) = engine("").await else { return };
+    let (Some(e), Some(apart)) = (engine("").await, engine_apart().await) else { return };
     let mut conditions: Vec<(&str, String, Vec<ScalarValue>)> = vec![];
     for table in TYPES {
         for batch in run(&e, &format!("select * from {table}"), vec![]).await.unwrap() {
@@ -81,22 +93,101 @@ async fn sending_filters_never_changes_the_result() {
         }
     }
     let checked = conditions.len();
-    let count = |from: String, condition: String, params| {
-        let e = &e;
-        async move {
-            let sql = format!("select count(*) from {from} where {condition}");
-            let batches = run(e, &sql, params).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
-            array_value_to_string(batches[0].column(0), 0).unwrap()
-        }
+    let count = |e, from: String, condition: String, params| async move {
+        let sql = format!("select count(*) from {from} where {condition}");
+        let batches = run(e, &sql, params).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+        array_value_to_string(batches[0].column(0), 0).unwrap()
     };
+    let (e, apart) = (&e, &apart);
     let checks = conditions.into_iter().map(|(table, condition, params)| async move {
-        let sent = count(table.into(), condition.clone(), params.clone()).await;
-        let local = count(format!("(select * from {table} limit 1000000)"), condition.clone(), params.clone()).await;
-        (sent != local).then(|| format!("{table}: {condition} {params:?}: {sent} instead of {local}"))
+        let local = count(e, format!("(select * from {table} limit 1000000)"), condition.clone(), params.clone()).await;
+        // All in the database, and only as a sieve that Trevo applies again.
+        let exact = count(e, table.into(), condition.clone(), params.clone()).await;
+        let sieved = count(apart, table.into(), condition.clone(), params.clone()).await;
+        (exact != local || sieved != local)
+            .then(|| format!("{table}: {condition} {params:?}: {exact} and {sieved} instead of {local}"))
     });
     let wrong: Vec<String> = futures::stream::iter(checks).buffer_unordered(8).filter_map(|r| async { r }).collect().await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(checked > 800, "only {checked}");
+}
+
+/// The other half of the promise: a join, a group or the first rows give the same
+/// whether they run in the database or here.
+#[tokio::test(flavor = "multi_thread")]
+async fn running_at_the_source_never_changes_the_result() {
+    let (Some(e), Some(apart)) = (engine("").await, engine_apart().await) else { return };
+    let mut queries: Vec<String> = vec![];
+    for table in TYPES {
+        let id = if table == "metas.metas" { "cliente_id" } else { "id" };
+        let sample = run(&e, &format!("select * from {table} limit 1"), vec![]).await.unwrap();
+        for field in sample[0].schema().fields() {
+            let c = field.name();
+            queries.push(format!("select {c}, count(*) from {table} group by {c}"));
+            queries.push(format!("select distinct {c}, {id} from {table}"));
+            queries.push(format!("select count({c}), count(distinct {c}) from {table}"));
+            queries.push(format!("select a.{id}, b.{id}, b.{c} from {table} a join {table} b on a.{c} = b.{c}"));
+            queries.push(format!("select a.{id}, b.{c} from {table} a left join {table} b on a.{c} = b.{c} and b.{id} > 1"));
+            for order in ["asc nulls first", "asc nulls last", "desc nulls first", "desc nulls last"] {
+                queries.push(format!("select {id}, {c} from {table} order by {c} {order}, {id} limit 2"));
+            }
+            for f in ["min", "max"] {
+                queries.push(format!("select {f}({c}) from {table}"));
+                queries.push(format!("select {f}({c}) from {table} where {id} > 1000"));
+            }
+            if field.data_type().is_numeric() {
+                // Averaging integers beyond 2^53, PostgreSQL is exact and Trevo is not.
+                let exact = !(field.data_type().is_integer() && c.ends_with("i8"));
+                for f in ["sum", "avg"].into_iter().filter(|f| exact || *f == "sum") {
+                    queries.push(format!("select {f}({c}) from {table}"));
+                    queries.push(format!("select {f}({c}) from {table} where {id} > 1000"));
+                    queries.push(format!("select {id} % 2, {f}({c}) from {table} group by 1"));
+                }
+            }
+        }
+    }
+    let total = queries.len();
+    let (e, apart) = (&e, &apart);
+    let checks = queries.into_iter().map(|sql| async move {
+        let of = |r: Result<Vec<RecordBatch>, String>| {
+            r.map(|batches| {
+                let mut rows = text(&batches);
+                rows.sort();
+                rows
+            })
+        };
+        let (there, here) = (of(run(e, &sql, vec![]).await), of(run(apart, &sql, vec![]).await));
+        let both_fail = there.is_err() && here.is_err();
+        (there != here && !both_fail).then(|| format!("{sql}\n    there: {there:?}\n    here:  {here:?}"))
+    });
+    let wrong: Vec<String> = futures::stream::iter(checks).buffer_unordered(8).filter_map(|r| async { r }).collect().await;
+    assert!(wrong.is_empty(), "{} of {total}\n{}", wrong.len(), wrong.join("\n"));
+    assert!(total > 800, "only {total}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_source_answers_alone() {
+    let Some(e) = engine("").await else { return };
+    let plan = |sql: &'static str| {
+        let e = &e;
+        async move { rows(e, &format!("explain {sql}")).await.join("\n") }
+    };
+    for sql in [
+        "select cliente_id, count(*), sum(total) from vendas.pedidos where total > 10 group by 1",
+        "select a.cliente_id, count(*) from vendas.pedidos a join vendas.pedidos b on a.id = b.id group by 1",
+        "select nome, count(*) from crm.clientes group by nome",
+        "select cliente_id, count(*) from eventos.acessos group by 1 order by 2 desc limit 3",
+    ] {
+        let plan = plan(sql).await;
+        assert!(!plan.contains("HashJoinExec") && !plan.contains("AggregateExec") && plan.contains("GROUP BY"), "{plan}");
+    }
+    // The aggregation runs there and the join with another database, here.
+    let mixed = "select c.nome, t.n from crm.clientes c
+                 join (select cliente_id, count(*) n from vendas.pedidos group by 1) t on t.cliente_id = c.id";
+    let plan = plan(mixed).await;
+    assert!(plan.contains("HashJoinExec") && !plan.contains("AggregateExec"), "{plan}");
+    let e2 = rows(&e, &format!("{mixed} order by 1")).await;
+    assert_eq!(e2, ["Ana|6", "José|6", "Zé d'Ávila \\ Cia|6", "ana|6"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
