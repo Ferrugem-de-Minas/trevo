@@ -1,0 +1,31 @@
+# Test databases: docker compose -f dev/docker-compose.yml up -d --wait
+name: trevo-dev
+services:
+  postgres:
+    image: postgres:16-alpine
+    network_mode: bridge
+    environment: { POSTGRES_PASSWORD: trevo, POSTGRES_USER: trevo, POSTGRES_DB: vendas }
+    ports: ["127.0.0.1:56432:5432"]
+    volumes: ["./fixtures/postgres.sql:/docker-entrypoint-initdb.d/01.sql:ro"]
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "trevo", "-d", "vendas"], interval: 2s, retries: 60 }
+  mysql:
+    image: mysql:8.4
+    network_mode: bridge
+    environment: { MYSQL_ROOT_PASSWORD: trevo, MYSQL_USER: trevo, MYSQL_PASSWORD: trevo, MYSQL_DATABASE: crm }
+    ports: ["127.0.0.1:56306:3306"]
+    volumes: ["./fixtures/mysql.sql:/docker-entrypoint-initdb.d/01.sql:ro"]
+    healthcheck: { test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-utrevo", "-ptrevo"], interval: 2s, retries: 90 }
+  mariadb:
+    image: mariadb:10
+    network_mode: bridge
+    environment: { MARIADB_ROOT_PASSWORD: trevo, MARIADB_USER: trevo, MARIADB_PASSWORD: trevo, MARIADB_DATABASE: crm }
+    ports: ["127.0.0.1:56307:3306"]
+    volumes: ["./fixtures/mysql.sql:/docker-entrypoint-initdb.d/01.sql:ro"]
+    healthcheck: { test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "-utrevo", "-ptrevo"], interval: 2s, retries: 90 }
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.3
+    network_mode: bridge
+    environment: { CLICKHOUSE_USER: trevo, CLICKHOUSE_PASSWORD: trevo, CLICKHOUSE_DB: eventos }
+    ports: ["127.0.0.1:56123:8123"]
+    volumes: ["./fixtures/clickhouse.sql:/docker-entrypoint-initdb.d/01.sql:ro"]
+    healthcheck: { test: ["CMD", "clickhouse-client", "--user", "trevo", "--password", "trevo", "-q", "SELECT count() FROM eventos.tipos"], interval: 2s, retries: 90 }

@@ -1,0 +1,414 @@
+//! What the JDBC driver and the engine say to each other over stdin and stdout.
+//!
+//! Every message is a u32 length and a body, big-endian like Java's DataInputStream.
+//! Request: u32 id, u8 operation, arguments. Answer: u32 id, u8 status (0 ok, 1 error), result.
+//! Text is a u32 length plus UTF-8. The Java side is `Wire.java`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use datafusion::arrow::array::*;
+use datafusion::arrow::compute::{cast_with_options, CastOptions};
+use datafusion::arrow::datatypes::*;
+use datafusion::common::ScalarValue;
+use datafusion::physical_plan::SendableRecordBatchStream;
+use futures::{FutureExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Notify};
+
+use crate::config::Config;
+use crate::engine::{message, Engine};
+use crate::types::{parse_decimal, ColType, WIDE_DECIMAL};
+
+/// Rows per answer.
+const PAGE: usize = 2048;
+const MAX_REQUEST: usize = 64 * 1024 * 1024;
+const END: u32 = u32::MAX;
+
+mod op {
+    pub const OPEN: u8 = 1;
+    pub const METADATA: u8 = 2;
+    pub const EXECUTE: u8 = 3;
+    pub const FETCH: u8 = 4;
+    pub const CLOSE: u8 = 5;
+    pub const CANCEL: u8 = 6;
+    pub const USE: u8 = 7;
+}
+
+struct Cursor {
+    cancel: Notify,
+    canceled: std::sync::atomic::AtomicBool,
+    stream: tokio::sync::Mutex<Option<Running>>,
+}
+
+struct Running {
+    stream: SendableRecordBatchStream,
+    types: Vec<ColType>,
+    /// Rows that arrived but didn't fit in the last answer.
+    pending: Option<RecordBatch>,
+}
+
+impl Cursor {
+    async fn or_cancel<T>(&self, work: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+        let canceled = || self.canceled.load(std::sync::atomic::Ordering::SeqCst);
+        if canceled() {
+            return Err("query canceled".into());
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancel.notified() => Err("query canceled".into()),
+            r = work => r,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Server {
+    engine: tokio::sync::RwLock<Option<Arc<Engine>>>,
+    cursors: Mutex<HashMap<u32, Arc<Cursor>>>,
+}
+
+/// Serves until the other side closes the input.
+pub async fn serve(input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin + Send + 'static) -> std::io::Result<()> {
+    let server = Arc::new(Server::default());
+    let (answers, mut queue) = mpsc::channel::<Vec<u8>>(4);
+    let writer = tokio::spawn(async move {
+        while let Some(answer) = queue.recv().await {
+            output.write_u32(answer.len() as u32).await?;
+            output.write_all(&answer).await?;
+            output.flush().await?;
+        }
+        std::io::Result::Ok(())
+    });
+    let mut input = BufReader::new(input);
+    let mut running = tokio::task::JoinSet::new();
+    // An error here is the end of the input: the program that uses the driver is gone.
+    while let Ok(len) = input.read_u32().await {
+        if len as usize > MAX_REQUEST {
+            break;
+        }
+        let mut body = vec![0; len as usize];
+        if input.read_exact(&mut body).await.is_err() {
+            break;
+        }
+        let mut request = Reader(&body);
+        let (Ok(id), Ok(operation)) = (request.u32(), request.u8()) else { break };
+        // Registered before the next request is read, so that a cancel always finds it.
+        if operation == op::EXECUTE {
+            if let Ok(cursor) = Reader(request.0).u32() {
+                let fresh = Cursor { cancel: Notify::new(), canceled: false.into(), stream: Default::default() };
+                server.cursors.lock().unwrap().insert(cursor, Arc::new(fresh));
+            }
+        }
+        let rest = request.0.to_vec();
+        let (server, answers) = (server.clone(), answers.clone());
+        while running.try_join_next().is_some() {}
+        running.spawn(async move {
+            let work = std::panic::AssertUnwindSafe(server.handle(operation, &rest)).catch_unwind();
+            let result = work.await.unwrap_or_else(|_| Err("internal error in the Trevo engine".into()));
+            let mut answer = Vec::new();
+            put_u32(&mut answer, id);
+            match result {
+                Ok(body) => {
+                    answer.push(0);
+                    answer.extend(body);
+                }
+                Err(e) => {
+                    answer.push(1);
+                    put_str(&mut answer, &e);
+                }
+            }
+            let _ = answers.send(answer).await;
+        });
+    }
+    running.shutdown().await;
+    drop((server, answers));
+    let _ = writer.await;
+    Ok(())
+}
+
+impl Server {
+    async fn handle(&self, operation: u8, body: &[u8]) -> Result<Vec<u8>, String> {
+        let mut r = Reader(body);
+        let mut out = vec![];
+        match operation {
+            op::OPEN => {
+                let config = if r.u8()? == 0 {
+                    let path = r.str()?;
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("can't read {path}: {e}"))?;
+                    Config::from_toml(&text)?
+                } else {
+                    let memory_limit_mb = match r.u32()? {
+                        0 => crate::config::DEFAULT_MEMORY_MB,
+                        mb => mb as usize,
+                    };
+                    let count = r.u32()?;
+                    let sources = (0..count).map(|_| Ok((r.str()?, r.str()?))).collect::<Result<_, String>>()?;
+                    Config { sources, memory_limit_mb }.resolve(|name| std::env::var(name).ok())?
+                };
+                let engine = Engine::open(&config).await?;
+                let failures: Vec<_> =
+                    engine.members.values().filter_map(|m| Some(format!("{}: {}", m.name, m.tables.as_ref().err()?))).collect();
+                if failures.len() == engine.members.len() {
+                    return Err(format!("no source is available. {}", failures.join(". ")));
+                }
+                put_u32(&mut out, failures.len() as u32);
+                failures.iter().for_each(|f| put_str(&mut out, f));
+                *self.engine.write().await = Some(Arc::new(engine));
+            }
+            op::METADATA => metadata(&*self.engine().await?, &mut out),
+            op::EXECUTE => {
+                let cursor = self.cursor(r.u32()?)?;
+                let sql = r.str()?;
+                let max_rows = r.u32()?;
+                let count = r.u32()?;
+                let params = (0..count).map(|_| r.param()).collect::<Result<Vec<_>, _>>()?;
+                let engine = self.engine().await?;
+                let max_rows = (max_rows > 0).then_some(max_rows as usize);
+                let stream = cursor.or_cancel(engine.query(&sql, params, max_rows)).await?;
+                let schema = stream.schema();
+                let types: Vec<ColType> = schema.fields().iter().map(|f| ColType::from_arrow(f.data_type())).collect();
+                put_u32(&mut out, types.len() as u32);
+                for (field, ty) in schema.fields().iter().zip(&types) {
+                    put_str(&mut out, field.name());
+                    put_type(&mut out, *ty);
+                }
+                *cursor.stream.lock().await = Some(Running { stream, types, pending: None });
+            }
+            op::FETCH => {
+                let cursor = self.cursor(r.u32()?)?;
+                let mut slot = cursor.stream.lock().await;
+                let Some(Running { stream, types, pending }) = slot.as_mut() else {
+                    put_u32(&mut out, END);
+                    return Ok(out);
+                };
+                let next = async {
+                    loop {
+                        if let Some(batch) = pending.take() {
+                            if batch.num_rows() > 0 {
+                                return Ok(Some(batch));
+                            }
+                        }
+                        match stream.next().await {
+                            None => return Ok(None),
+                            Some(batch) => *pending = Some(batch.map_err(message)?),
+                        }
+                    }
+                };
+                let result = match cursor.or_cancel(next).await {
+                    Ok(Some(batch)) => {
+                        let page = batch.slice(0, batch.num_rows().min(PAGE));
+                        *pending = Some(batch.slice(page.num_rows(), batch.num_rows() - page.num_rows()));
+                        encode(&page, types, &mut out)
+                    }
+                    Ok(None) => {
+                        put_u32(&mut out, END);
+                        *slot = None;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                if result.is_err() {
+                    // Dropping the stream is what stops the work, here and in the databases.
+                    *slot = None;
+                }
+                result?;
+            }
+            op::CLOSE | op::CANCEL => {
+                let id = r.u32()?;
+                let cursor = match operation {
+                    op::CLOSE => self.cursors.lock().unwrap().remove(&id),
+                    _ => self.cursors.lock().unwrap().get(&id).cloned(),
+                };
+                if let Some(cursor) = cursor {
+                    cursor.canceled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cursor.cancel.notify_one();
+                }
+            }
+            op::USE => {
+                let (catalog, schema) = (r.option()?, r.option()?);
+                self.engine().await?.set_default(catalog, schema);
+            }
+            _ => return Err(format!("unknown operation {operation}")),
+        }
+        Ok(out)
+    }
+
+    async fn engine(&self) -> Result<Arc<Engine>, String> {
+        self.engine.read().await.clone().ok_or_else(|| "the connection is not open".into())
+    }
+
+    fn cursor(&self, id: u32) -> Result<Arc<Cursor>, String> {
+        self.cursors.lock().unwrap().get(&id).cloned().ok_or_else(|| "the result is already closed".into())
+    }
+}
+
+fn metadata(engine: &Engine, out: &mut Vec<u8>) {
+    put_u32(out, engine.members.len() as u32);
+    for m in engine.members.values() {
+        put_str(out, &m.name);
+        put_str(out, m.source.as_ref().map_or("", |s| s.dialect().name()));
+        put_str(out, &m.default_schema());
+        let tables = m.tables.as_deref().unwrap_or_default();
+        put_u32(out, tables.len() as u32);
+        for t in tables {
+            put_str(out, &t.schema);
+            put_str(out, &t.name);
+            out.push(t.is_view as u8);
+            put_u32(out, t.columns.len() as u32);
+            for c in &t.columns {
+                put_str(out, &c.name);
+                put_str(out, &c.native);
+                put_type(out, c.ty);
+                out.push(c.nullable as u8);
+                put_u32(out, c.pk.unwrap_or(0) as u32);
+            }
+        }
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        if n > self.0.len() {
+            return Err("truncated request".into());
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i64(&mut self) -> Result<i64, String> {
+        Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn str(&mut self) -> Result<String, String> {
+        String::from_utf8(self.bytes()?).map_err(|_| "text that is not UTF-8".into())
+    }
+    fn option(&mut self) -> Result<Option<String>, String> {
+        if self.u8()? == 0 {
+            Ok(None)
+        } else {
+            self.str().map(Some)
+        }
+    }
+    fn param(&mut self) -> Result<ScalarValue, String> {
+        Ok(match self.u8()? {
+            0 => ScalarValue::Null,
+            1 => ScalarValue::Boolean(Some(self.u8()? != 0)),
+            4 => ScalarValue::Int64(Some(self.i64()?)),
+            6 => ScalarValue::Float64(Some(f64::from_bits(self.i64()? as u64))),
+            7 => decimal_param(&self.str()?)?,
+            8 => ScalarValue::Date32(Some(self.i64()? as i32)),
+            9 => ScalarValue::Time64Microsecond(Some(self.i64()?)),
+            10 => ScalarValue::TimestampMicrosecond(Some(self.i64()?), None),
+            11 => ScalarValue::TimestampMicrosecond(Some(self.i64()?), Some("UTC".into())),
+            12 => ScalarValue::Utf8(Some(self.str()?)),
+            13 => ScalarValue::Binary(Some(self.bytes()?)),
+            t => return Err(format!("unknown parameter type {t}")),
+        })
+    }
+}
+
+/// The smallest decimal type that holds the number.
+fn decimal_param(text: &str) -> Result<ScalarValue, String> {
+    let scale = text.split_once('.').map_or(0, |(_, f)| f.len());
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    if digits <= 38 {
+        let v = parse_decimal(text, 38, scale as i8)?;
+        let precision = digits.max(scale).max(1) as u8;
+        return Ok(ScalarValue::Decimal128(v.to_i128(), precision, scale as i8));
+    }
+    let ColType::Decimal(p, s) = WIDE_DECIMAL else { unreachable!() };
+    Ok(ScalarValue::Decimal256(Some(parse_decimal(text, p, s)?), p, s))
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend(v.to_be_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, v: &[u8]) {
+    put_u32(out, v.len() as u32);
+    out.extend(v);
+}
+
+fn put_str(out: &mut Vec<u8>, v: &str) {
+    put_bytes(out, v.as_bytes());
+}
+
+fn put_type(out: &mut Vec<u8>, ty: ColType) {
+    let (code, p, s) = match ty {
+        ColType::Bool => (1, 0, 0),
+        ColType::Int16 => (2, 0, 0),
+        ColType::Int32 => (3, 0, 0),
+        ColType::Int64 => (4, 0, 0),
+        ColType::Float32 => (5, 0, 0),
+        ColType::Float64 => (6, 0, 0),
+        ColType::Decimal(p, s) => (7, p, s as u8),
+        ColType::Date => (8, 0, 0),
+        ColType::Time => (9, 0, 0),
+        ColType::Timestamp => (10, 0, 0),
+        ColType::TimestampTz => (11, 0, 0),
+        ColType::Text => (12, 0, 0),
+        ColType::Binary => (13, 0, 0),
+    };
+    out.extend([code, p, s]);
+}
+
+/// u32 rows; then, for each column, one byte per row (1 = NULL) and the values that are not NULL.
+fn encode(batch: &RecordBatch, types: &[ColType], out: &mut Vec<u8>) -> Result<(), String> {
+    let rows = batch.num_rows();
+    put_u32(out, rows as u32);
+    let options = CastOptions { safe: false, ..Default::default() };
+    for (array, ty) in batch.columns().iter().zip(types) {
+        let array = cast_with_options(array, &ty.arrow(), &options).map_err(|e| e.to_string())?;
+        out.extend((0..rows).map(|i| array.is_null(i) as u8));
+        let valid = (0..rows).filter(|i| array.is_valid(*i));
+        macro_rules! fixed {
+            ($t:ty) => {{
+                let a = array.as_primitive::<$t>();
+                valid.for_each(|i| out.extend(a.value(i).to_be_bytes()))
+            }};
+        }
+        match ty {
+            ColType::Bool => {
+                let a = array.as_boolean();
+                valid.for_each(|i| out.push(a.value(i) as u8))
+            }
+            ColType::Int16 => fixed!(Int16Type),
+            ColType::Int32 => fixed!(Int32Type),
+            ColType::Int64 => fixed!(Int64Type),
+            ColType::Float32 => fixed!(Float32Type),
+            ColType::Float64 => fixed!(Float64Type),
+            ColType::Date => fixed!(Date32Type),
+            ColType::Time => fixed!(Time64MicrosecondType),
+            ColType::Timestamp | ColType::TimestampTz => fixed!(TimestampMicrosecondType),
+            ColType::Decimal(p, _) if *p <= 38 => {
+                let a = array.as_primitive::<Decimal128Type>();
+                valid.for_each(|i| put_str(out, &a.value_as_string(i)))
+            }
+            ColType::Decimal(..) => {
+                let a = array.as_primitive::<Decimal256Type>();
+                valid.for_each(|i| put_str(out, &a.value_as_string(i)))
+            }
+            ColType::Text => {
+                let a = array.as_string::<i32>();
+                valid.for_each(|i| put_str(out, a.value(i)))
+            }
+            ColType::Binary => {
+                let a = array.as_binary::<i32>();
+                valid.for_each(|i| put_bytes(out, a.value(i)))
+            }
+        }
+    }
+    Ok(())
+}

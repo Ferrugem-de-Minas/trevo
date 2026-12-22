@@ -1,0 +1,8 @@
+Trevo
+Copyright 2026 the Trevo authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The engine executes queries with Apache DataFusion and Apache Arrow
+(https://datafusion.apache.org), Copyright The Apache Software Foundation,
+also under the Apache License, Version 2.0.

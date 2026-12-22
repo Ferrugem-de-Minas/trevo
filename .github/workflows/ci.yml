@@ -1,0 +1,106 @@
+# Tests every push. When the version in Cargo.toml has no release yet, main also
+# publishes it: one JAR with the engine for every platform.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "clippy, rustfmt" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: docker compose -f dev/docker-compose.yml up -d --wait
+      - run: sqlite3 dev/metas.sqlite < dev/fixtures/sqlite.sql
+      - run: cargo test --locked
+        env: { TREVO_TEST_DATABASES: "1" }
+
+  engine:
+    strategy:
+      matrix:
+        include:
+          # 22.04: an older glibc runs in more distributions.
+          - { platform: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { platform: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { platform: macos-arm64, os: macos-14, target: aarch64-apple-darwin }
+          - { platform: macos-x86_64, os: macos-14, target: x86_64-apple-darwin }
+          - { platform: windows-x86_64, os: windows-2022, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}" }
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "${{ matrix.target }}" }
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - shell: bash
+        run: |
+          mkdir -p native/${{ matrix.platform }}
+          cp target/${{ matrix.target }}/release/trevo${{ runner.os == 'Windows' && '.exe' || '' }} native/${{ matrix.platform }}/
+      - uses: actions/upload-artifact@v4
+        with: { name: "native-${{ matrix.platform }}", path: native, if-no-files-found: error, retention-days: 3 }
+
+  jar:
+    needs: engine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "native-*", path: dist/native, merge-multiple: true }
+      - run: docker compose -f dev/docker-compose.yml up -d --wait
+      - run: sqlite3 dev/metas.sqlite < dev/fixtures/sqlite.sql
+      - run: jdbc/test.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: jar, path: "dist/*.jar", if-no-files-found: error, retention-days: 7 }
+
+  # The same JAR, on the systems where nobody here tests by hand.
+  smoke:
+    needs: jar
+    strategy:
+      matrix: { os: [macos-14, windows-2022, ubuntu-22.04-arm] }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: actions/download-artifact@v4
+        with: { name: jar }
+      - shell: bash
+        run: |
+          python3 -c "import sqlite3; sqlite3.connect('dev/metas.sqlite').executescript(open('dev/fixtures/sqlite.sql', encoding='utf-8').read())" \
+            || python -c "import sqlite3; sqlite3.connect('dev/metas.sqlite').executescript(open('dev/fixtures/sqlite.sql', encoding='utf-8').read())"
+          java -cp "$(ls trevo-jdbc-*.jar)" jdbc/test/Smoke.java
+
+  release:
+    if: github.event_name == 'push'
+    needs: [test, jar, smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: jar, path: out }
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already published"; exit 0; fi
+          gh release create "v$version" out/*.jar --target "$GITHUB_SHA" --title "Trevo $version" --notes "$(git log -1 --format=%B)"

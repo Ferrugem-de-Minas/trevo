@@ -1,0 +1,33 @@
+[package]
+name = "trevo"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Federated SQL engine and JDBC driver: one query across PostgreSQL, MySQL, ClickHouse and SQLite"
+repository = "https://github.com/Ferrugem-de-Minas/trevo"
+
+[dependencies]
+datafusion = { version = "56", default-features = false, features = ["sql", "nested_expressions", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "encoding_expressions"] }
+arrow-ipc = "60"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "query", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync", "time"] }
+async-trait = "0.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+url = "2"
+percent-encoding = "2"
+
+# The disk of a laptop is not infinite: DataFusion with debug info takes many GB.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = true
