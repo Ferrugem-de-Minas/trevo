@@ -25,9 +25,9 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
 
-use super::filters::{Translator, Trust};
 use super::ports::Source;
-use crate::domain::types::{arrow_schema, at, ColType, Column, Mapping, Table};
+use super::scan::Scan;
+use crate::domain::types::{arrow_schema, ColType, Column, Mapping, Table};
 
 /// A configured source, connected or not.
 #[derive(Debug)]
@@ -256,34 +256,15 @@ struct RemoteExec {
 }
 
 impl RemoteExec {
-    fn sql(&self) -> String {
-        let q = self.source.dialect();
-        let select = if self.columns.is_empty() {
-            "1".to_string()
-        } else {
-            self.columns
-                .iter()
-                .enumerate()
-                .map(|(i, c)| format!("{} AS trevo_{i}", at(&c.map.select, &c.quoted(q))))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let sieve = Translator { columns: &self.columns, dialect: q, trust: Trust::Sieve };
-        let filters: Vec<String> = self.filters.iter().filter_map(|f| sieve.condition(f)).collect();
-        let (top, end) = self.limit.map(|n| q.limit(n)).unwrap_or_default();
-        let mut sql = format!("SELECT {top}{select} FROM {}", self.from);
-        if !filters.is_empty() {
-            sql.push_str(&format!(" WHERE {}", filters.join(" AND ")));
-        }
-        sql.push_str(&end);
-        sql
+    fn request(&self) -> String {
+        self.source.request(&Scan { from: &self.from, columns: &self.columns, filters: &self.filters, limit: self.limit })
     }
 }
 
 impl DisplayAs for RemoteExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         let sent = self.sent.lock().unwrap().clone();
-        let mut sql = sent.unwrap_or_else(|| self.sql());
+        let mut sql = sent.unwrap_or_else(|| self.request());
         if let Some((end, _)) = sql.char_indices().nth(2000) {
             sql.truncate(end);
             sql.push('…');
@@ -363,7 +344,7 @@ impl ExecutionPlan for RemoteExec {
         // Lazy: a join only asks for this side after reading the other one, and by
         // then the filter with the keys it found is ready.
         let start = async move {
-            let sql = node.sql();
+            let sql = node.request();
             *node.sent.lock().unwrap() = Some(sql.clone());
             let mut stream = RecordBatchReceiverStreamBuilder::new(scan_schema(&node), 2);
             let out = stream.tx();
@@ -437,9 +418,7 @@ impl TableFunctionImpl for RemoteFunction {
         let columns = columns.map_err(|e| plan_datafusion_err!("source {name}: {e}"))?;
         Ok(Arc::new(RemoteTable {
             origin: name.clone(),
-            // On its own lines, in case the query ends in a comment. As a
-            // subquery, it can't be anything other than a SELECT.
-            from: format!("(\n{sql}\n) trevo_q"),
+            from: source.subquery(sql),
             schema: arrow_schema(&columns),
             columns: columns.into(),
             table: None,

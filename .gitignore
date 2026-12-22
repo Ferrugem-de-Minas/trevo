@@ -1,3 +1,4 @@
 /target/
 /dist/
 /dev/metas.sqlite
+derby.log

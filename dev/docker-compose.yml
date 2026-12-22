@@ -29,3 +29,11 @@ services:
     ports: ["127.0.0.1:56123:8123"]
     volumes: ["./fixtures/clickhouse.sql:/docker-entrypoint-initdb.d/01.sql:ro"]
     healthcheck: { test: ["CMD", "clickhouse-client", "--user", "trevo", "--password", "trevo", "-q", "SELECT count() FROM eventos.tipos"], interval: 2s, retries: 90 }
+  mongo:
+    # MONGO_TAG=8 in the CI. The default is small, and the oldest one that the driver takes.
+    image: mongo:${MONGO_TAG:-4.4}
+    network_mode: bridge
+    environment: { MONGO_INITDB_ROOT_USERNAME: trevo, MONGO_INITDB_ROOT_PASSWORD: trevo, MONGO_INITDB_DATABASE: loja }
+    ports: ["127.0.0.1:56017:27017"]
+    volumes: ["./fixtures/mongo.js:/docker-entrypoint-initdb.d/01.js:ro"]
+    healthcheck: { test: ["CMD-SHELL", "(command -v mongosh || command -v mongo) >/dev/null && $$(command -v mongosh || command -v mongo) --quiet -u trevo -p trevo --authenticationDatabase admin loja --eval 'quit(db.pronto.count() == 1 ? 0 : 1)'"], interval: 3s, retries: 60 }

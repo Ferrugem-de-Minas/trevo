@@ -7,4 +7,5 @@ mod federation;
 mod filters;
 mod functions;
 pub mod ports;
+pub mod scan;
 mod writes;

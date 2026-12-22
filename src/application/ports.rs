@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use tokio::sync::mpsc::Sender;
 
+use super::scan::Scan;
 use crate::domain::dialect::Dialect;
 use crate::domain::types::{Column, Table};
 
@@ -94,8 +95,20 @@ pub trait Source: Send + Sync + std::fmt::Debug {
     /// The columns of a query written in the database's own SQL.
     async fn describe(&self, sql: &str) -> Result<Vec<Column>, String>;
 
-    /// Runs `sql`, whose output must be the `select` of each column, in order.
-    async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String>;
+    /// What to send for a reading, in the language of the source.
+    fn request(&self, scan: &Scan) -> String {
+        scan.sql(self.dialect())
+    }
+
+    /// A query of the user in the place of a table.
+    fn subquery(&self, query: &str) -> String {
+        // On its own lines, in case the query ends in a comment. As a subquery,
+        // it can't be anything other than a SELECT.
+        format!("(\n{query}\n) trevo_q")
+    }
+
+    /// Runs a `request`, which gives the `select` of each column, in order.
+    async fn stream(&self, request: &str, columns: &[Column], out: Batches) -> Result<(), String>;
 
     /// A quick guess of the size of a table that `tables` could not tell.
     async fn estimate_rows(&self, _table: &Table) -> Option<u64> {

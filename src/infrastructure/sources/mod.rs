@@ -2,8 +2,11 @@
 
 mod clickhouse;
 mod jdbc;
+mod mongo;
 mod mysql;
 mod postgres;
+mod servicenow;
+mod splunk;
 mod sqlite;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,16 +38,89 @@ impl Connect for Connector {
             "mysql" | "mariadb" => Arc::new(mysql::Mysql::new(url)?),
             "sqlite" => Arc::new(sqlite::Sqlite::new(url)?),
             "clickhouse" | "http" | "https" => Arc::new(clickhouse::Clickhouse::new(url)?),
+            "mongodb" | "mongodb+srv" => Arc::new(mongo::Mongo::new(url)?),
+            "splunk" => Arc::new(splunk::Splunk::new(url)?),
+            "servicenow" => Arc::new(servicenow::ServiceNow::new(url)?),
             "jdbc" => Arc::new(jdbc::Jdbc::new(settings, self.bridge.clone())),
             // The URL may hold a password, so it never goes into a message.
-            _ => {
-                return Err(
-                    "unknown kind of database: the URL must start with postgres://, mysql://, sqlite:, clickhouse:// or jdbc:"
-                        .into(),
-                )
-            }
+            _ => return Err(
+                "unknown kind of database: the URL must start with postgres://, mysql://, sqlite:, clickhouse://, mongodb://, \
+                    splunk://, servicenow:// or jdbc:"
+                    .into(),
+            ),
         })
     }
+}
+
+/// What HTTP needs, without what the URL says to Trevo: address, user and password.
+struct Site {
+    http: reqwest::Client,
+    base: url::Url,
+    user: String,
+    password: String,
+    options: std::collections::BTreeMap<String, String>,
+}
+
+impl Site {
+    /// `name://user:password@host:port/?option=value`. The addresses are https,
+    /// unless the option http=true says otherwise.
+    fn new(url: &str, scheme: &str, port: u16) -> Result<Site, String> {
+        let bad = |e: &dyn std::fmt::Display| format!("invalid connection URL: {e}");
+        let rest = url.split_once("://").map(|(_, rest)| rest).ok_or("invalid connection URL: it needs ://")?;
+        let mut base = url::Url::parse(&format!("https://{rest}")).map_err(|e| bad(&e))?;
+        let decode = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+        let (user, password) = (decode(base.username()), decode(base.password().unwrap_or_default()));
+        let options: std::collections::BTreeMap<_, _> = base.query_pairs().into_owned().collect();
+        let on = |name: &str, value: &str| options.get(name).is_some_and(|v| v == value);
+        if base.port().is_none() {
+            base.set_port(Some(port)).map_err(|_| bad(&format!("{scheme}:// needs a host")))?;
+        }
+        if on("http", "true") {
+            base = url::Url::parse(&base.as_str().replacen("https", "http", 1)).map_err(|e| bad(&e))?;
+        }
+        let _ = base.set_username("");
+        let _ = base.set_password(None);
+        base.set_query(None);
+        base.set_path("/");
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .danger_accept_invalid_certs(on("verify", "false"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Site { http, base, user, password, options })
+    }
+
+    fn signed(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        // Only a password: it is a token.
+        if self.user.is_empty() {
+            request.bearer_auth(&self.password)
+        } else {
+            request.basic_auth(&self.user, Some(&self.password))
+        }
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        let response = self.signed(request).send().await.map_err(network)?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.text().await.unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let said = json["messages"][0]["text"].as_str().or(json["error"]["message"].as_str());
+        Err(match said {
+            Some(said) => format!("{said} ({status})"),
+            None => format!("the server answered {status}"),
+        })
+    }
+}
+
+fn network(e: reqwest::Error) -> String {
+    let mut cause: &dyn std::error::Error = &e;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    format!("network failure: {cause}")
 }
 
 /// A database error in the words of the database, without sqlx's wrapping.

@@ -2,7 +2,9 @@
 //! Nothing here talks to a database, a file or the network.
 
 pub mod calendar;
+pub mod condition;
 pub mod dialect;
+pub mod json;
 pub mod literal;
 pub mod types;
 pub mod values;

@@ -86,13 +86,7 @@ impl Clickhouse {
             .header("X-ClickHouse-User", &self.user)
             .header("X-ClickHouse-Key", &self.password)
             .body(sql);
-        let response = request.send().await.map_err(|e| {
-            let mut cause: &dyn std::error::Error = &e;
-            while let Some(next) = cause.source() {
-                cause = next;
-            }
-            format!("network failure: {cause}")
-        })?;
+        let response = request.send().await.map_err(network)?;
         if !response.status().is_success() {
             return Err(response.text().await.unwrap_or_default().trim().to_string());
         }
