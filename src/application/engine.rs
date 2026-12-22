@@ -23,6 +23,7 @@ use super::estimates;
 use super::external::{self, External};
 use super::federation::RunAtSource;
 use super::functions::Functions;
+use super::memory::Memory;
 use super::native::Native;
 use super::ports::{Connect, FunctionSettings, Settings, Source, SourceSettings};
 use super::writes;
@@ -91,7 +92,7 @@ impl Engine {
         options.hash_join_inlist_pushdown_max_distinct_values = 5000;
         options.hash_join_inlist_pushdown_max_size = 1024 * 1024;
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(config.memory_limit_mb.saturating_mul(1024 * 1024), 1.0)
+            .with_memory_pool(Arc::new(Memory::new(config.memory_limit_mb.saturating_mul(1024 * 1024))))
             .build_arc()
             .map_err(message)?;
         let state = SessionStateBuilder::new()

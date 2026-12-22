@@ -8,6 +8,7 @@ pub mod external;
 mod federation;
 mod filters;
 mod functions;
+mod memory;
 pub mod native;
 pub mod ports;
 pub mod scan;

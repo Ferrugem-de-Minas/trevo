@@ -8,6 +8,7 @@ Trevo now takes your own functions in Java, pieces of native SQL in the middle o
 - **Db2 and Cassandra** are now tested. Cassandra is only read, except through `EXECUTE ON`, and receives only equalities.
 
 **Fixed**
+- A large join could fail with "resources exhausted" when an aggregation needed the last bytes of the memory.
 - `isBeforeFirst` was true for the empty lists of tables and columns.
 
 The [README](https://github.com/Ferrugem-de-Minas/trevo#readme) explains each part.
