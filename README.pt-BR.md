@@ -68,8 +68,10 @@ O Trevo manda para cada banco o que dá e faz o resto:
 - **Consultas inteiras.** Quando está tudo no mesmo banco, ele faz sozinho os joins, as agregações, o ORDER BY e o LIMIT,
   desde que isso não possa mudar o resultado.
 
-`explain analyze select …` mostra o que cada banco recebeu. O `explain select …`, sem rodar a consulta, também estima quantas
-linhas saem de cada etapa; os bancos dizem o que esperam, e as etapas do Trevo são palpites grosseiros. `run_at_source = false`, no começo do `trevo.toml`, tira os
+`explain analyze select …` mostra o que cada banco recebeu. O `explain select …` estima, sem rodar a
+consulta, quantas linhas saem de cada etapa e quantas o Trevo manipula até ali. Para isso, cada banco conta o que mandaria, por no máximo 5
+segundos; em tabelas com mais de 5 milhões de linhas, o Trevo usa as estatísticas que o banco guarda. `explain_seconds = 0`, no começo do
+arquivo, desliga a contagem. Uma condição que só o Trevo confere, como `like '%x%'`, continua sendo um palpite. `run_at_source = false`, no começo do `trevo.toml`, tira os
 joins e as agregações dos bancos.
 
 Para escrever uma consulta no SQL do próprio banco, use `remote()`. O resultado entra em joins como qualquer tabela:

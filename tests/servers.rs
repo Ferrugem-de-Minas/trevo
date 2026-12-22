@@ -63,14 +63,14 @@ const CASSANDRA: [&str; 9] = [
     "insert into trevo.tipos (id, vc) values (4, 'abc')",
 ];
 
-async fn sessions(name: &str) -> Option<(Engine, Engine)> {
+fn source(name: &str) -> Option<String> {
     std::env::var("TREVO_TEST_SERVERS").ok()?;
     let dir = std::env::var("TREVO_TEST_DRIVERS").expect("TREVO_TEST_DRIVERS");
     let jar = |start: &str| {
         let mut files = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path().display().to_string());
         files.find(|f| f.rsplit('/').next().unwrap().starts_with(start)).unwrap_or_else(|| panic!("no {start} in {dir}"))
     };
-    let source = match name {
+    Some(match name {
         "oracle" => format!(
             "{{ url = 'jdbc:oracle:thin:@127.0.0.1:56521/FREEPDB1', driver = '{}', user = 'trevo', password = 'trevo', writable = true, include = ['TREVO.*'] }}",
             jar("ojdbc")
@@ -87,7 +87,11 @@ async fn sessions(name: &str) -> Option<(Engine, Engine)> {
             "{{ url = 'jdbc:sqlserver://127.0.0.1:56433;encrypt=false', driver = '{}', user = 'sa', password = 'Trevo-2026', writable = true, include = ['dbo.*'] }}",
             jar("mssql")
         ),
-    };
+    })
+}
+
+async fn sessions(name: &str) -> Option<(Engine, Engine)> {
+    let source = source(name)?;
     let toml = format!("[sources]\n{name} = {source}");
     let connector = Arc::new(Connector::default());
     let first = Engine::open(&Config::from_toml(&toml).unwrap(), connector.clone()).await.unwrap();
@@ -122,6 +126,17 @@ async fn everything(name: &'static str, table: &'static str, expected: [&str; 2]
     let filters = common::filters_agree(&e, &apart, &[table]).await;
     let queries = common::sources_agree(&e, &apart, &[table]).await;
     assert!(filters > 100 && queries > 100, "only {filters} and {queries}");
+
+    let mut wrong = vec![];
+    for sql in [
+        format!("select * from {table} where id < 3"),
+        format!("select n, count(*) from {table} group by n"),
+        format!("select a.id from {table} a join {table} b on a.i8 = b.i8"),
+    ] {
+        wrong.extend(common::estimates_agree(&e, &sql, 2.0).await);
+        wrong.extend(common::estimates_agree(&apart, &sql, 2.0).await);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
     let change = |sql: String| {
         let e = &e;
@@ -193,9 +208,61 @@ async fn cassandra() {
         assert!(plan.contains(sent), "{plan}");
     }
     assert_eq!(rows(&e, &format!("select a.id from {t} a join {t} b on a.id = b.id + 1 order by 1")).await, ["2", "3", "4"]);
+    let counted = common::estimates_agree(&e, &format!("select b, count(*) from {t} where id > 1 group by b"), 3.0).await;
+    assert!(counted.is_empty(), "{}", counted.join("\n"));
     let native = "select vc from remote('cassandra', 'select id, vc from trevo.tipos where id = 1') where vc like 'A%'";
     assert_eq!(rows(&e, native).await, ["Ação d'água \\ 100%"]);
     assert_eq!(rows(&e, &native.replace("'A%'", "'x%'")).await.len(), 0);
     assert!(error(&e, &format!("select np('cassandra', 'id') from {t}")).await.contains("no expressions"));
     assert!(error(&e, &format!("delete from {t}")).await.contains("no transactions"));
+}
+
+/// Without counting, from the statistics that each database keeps.
+async fn remembers(name: &str, prepare: &[&str]) {
+    let Some(source) = source(name) else { return };
+    let toml = format!("run_at_source = false\nexplain_seconds = 0\n[sources]\n{name} = {source}");
+    let open = || async { Engine::open(&Config::from_toml(&toml).unwrap(), Arc::new(Connector::default())).await.unwrap() };
+    let first = open().await;
+    for sql in prepare {
+        first.execute_on(name, sql).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    // The sizes of the tables are read when it opens.
+    let e = open().await;
+    let sql = format!("select grupo, count(*) from {name}.muitos group by grupo");
+    let wrong = common::estimates_agree(&e, &sql, 2.0).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let text = rows(&e, &format!("explain {sql}")).await.join("\n");
+    assert!(text.contains("rows=20,000") && text.contains("(statistics)"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_remembers() {
+    remembers(
+        "oracle",
+        &[
+            "begin execute immediate 'drop table muitos'; exception when others then null; end;",
+            "create table muitos as select level id, mod(level, 50) grupo from dual connect by level <= 20000",
+            "begin dbms_stats.gather_table_stats(user, 'MUITOS'); end;",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_server_remembers() {
+    remembers("sqlserver", &[
+        "drop table if exists muitos",
+        "with n(id) as (select 1 union all select id + 1 from n where id < 20000) select id, id % 50 grupo into muitos from n option (maxrecursion 0)",
+        "create statistics grupo on muitos (grupo) with fullscan",
+    ]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn db2_remembers() {
+    remembers("db2", &[
+        "drop table if exists muitos",
+        "create table muitos (id int, grupo int)",
+        "insert into muitos with n(id) as (values 1 union all select id + 1 from n where id < 20000) select id, mod(id, 50) from n",
+        "call sysproc.admin_cmd('runstats on table db2inst1.muitos with distribution on all columns')",
+    ]).await;
 }

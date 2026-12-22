@@ -28,7 +28,7 @@ impl Scan<'_> {
         let columns = self.columns.iter().enumerate();
         let mut select: Vec<_> = columns.map(|(i, c)| format!("{} AS trevo_{i}", at(&c.map.select, &c.quoted(q)))).collect();
         if select.is_empty() {
-            select.push("1".into());
+            select.push("1 AS trevo_0".into());
         }
         let sieve = Translator { columns: self.columns, dialect: q, trust: Trust::Sieve };
         let filters: Vec<String> = self.filters.iter().filter_map(|f| sieve.condition(f)).collect();

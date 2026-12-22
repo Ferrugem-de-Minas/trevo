@@ -1,6 +1,6 @@
 //! Remote tables as DataFusion sees them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -12,7 +12,7 @@ use datafusion::catalog::{
 };
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{exec_datafusion_err, plan_datafusion_err, plan_err, ScalarValue, Statistics};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -22,6 +22,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, Repla
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
 
@@ -222,11 +223,13 @@ impl TableProvider for RemoteTable {
             origin: self.origin.clone(),
             source: self.source.clone(),
             from: self.from.clone(),
+            table: self.table.clone(),
             columns: picked.iter().map(|i| self.columns[*i].clone()).collect(),
             rows,
             limit,
             filters: vec![],
             sent: Arc::default(),
+            metrics: ExecutionPlanMetricsSet::new(),
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema.clone()),
                 Partitioning::UnknownPartitioning(1),
@@ -240,53 +243,37 @@ impl TableProvider for RemoteTable {
 
 /// Reads one remote table, with a query written at the last moment.
 #[derive(Debug, Clone)]
-struct RemoteExec {
-    origin: String,
-    source: Arc<dyn Source>,
+pub struct RemoteExec {
+    pub origin: String,
+    pub source: Arc<dyn Source>,
     from: String,
-    columns: Vec<Column>,
+    pub table: Option<Arc<Table>>,
+    pub columns: Vec<Column>,
     schema: SchemaRef,
-    rows: Option<u64>,
-    limit: Option<usize>,
-    filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// Of the whole table.
+    pub rows: Option<u64>,
+    pub limit: Option<usize>,
+    pub filters: Vec<Arc<dyn PhysicalExpr>>,
     /// The SQL that was sent, for EXPLAIN ANALYZE.
     sent: Arc<Mutex<Option<String>>>,
+    metrics: ExecutionPlanMetricsSet,
     properties: Arc<PlanProperties>,
 }
 
 impl RemoteExec {
-    fn request(&self) -> String {
-        self.source.request(&Scan { from: &self.from, columns: &self.columns, filters: &self.filters, limit: self.limit })
+    fn scan<'a>(&'a self, filters: &'a [Arc<dyn PhysicalExpr>]) -> Scan<'a> {
+        Scan { from: &self.from, columns: &self.columns, filters, limit: self.limit }
     }
-}
 
-/// Source and request -> the rows that the database expects to give.
-pub type Readings = HashMap<(String, String), Option<u64>>;
+    pub fn request(&self) -> String {
+        self.source.request(&self.scan(&self.filters))
+    }
 
-/// Asks the databases. The ones that don't say get a guess from the size of the table.
-pub async fn readings(plan: &Arc<dyn ExecutionPlan>) -> Result<Readings> {
-    let mut found = vec![];
-    plan.apply(|node| {
-        found.extend(node.downcast_ref::<RemoteExec>().cloned());
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    let asking = found.iter().map(|r| async move {
-        let request = r.request();
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), r.source.estimate(&request)).await;
-        let guess = || {
-            let rows = r.filters.iter().fold(r.rows?, |rows, _| rows.div_ceil(5));
-            Some(r.limit.map_or(rows, |n| rows.min(n as u64)))
-        };
-        ((r.origin.clone(), request), answer.ok().flatten().or_else(guess))
-    });
-    Ok(futures::future::join_all(asking).await.into_iter().collect())
-}
-
-/// If the step reads a source: its name, how many rows, and whether they come filtered.
-pub fn reading(plan: &dyn ExecutionPlan, readings: &Readings) -> Option<(String, Option<u64>, bool)> {
-    let r = plan.downcast_ref::<RemoteExec>()?;
-    let rows = readings.get(&(r.origin.clone(), r.request())).copied().flatten();
-    Some((r.origin.clone(), rows, !r.filters.is_empty()))
+    /// Whether the condition reaches the source, or only Trevo applies it.
+    pub fn sends(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        let one = std::slice::from_ref(filter);
+        self.source.request(&self.scan(one)) != self.source.request(&self.scan(&[]))
+    }
 }
 
 impl DisplayAs for RemoteExec {
@@ -304,6 +291,10 @@ impl DisplayAs for RemoteExec {
 impl ExecutionPlan for RemoteExec {
     fn name(&self) -> &str {
         "RemoteExec"
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -369,6 +360,7 @@ impl ExecutionPlan for RemoteExec {
 
     fn execute(&self, _: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let node = self.clone();
+        let output = MetricBuilder::new(&self.metrics).output_rows(0);
         // Lazy: a join only asks for this side after reading the other one, and by
         // then the filter with the keys it found is ready.
         let start = async move {
@@ -383,7 +375,11 @@ impl ExecutionPlan for RemoteExec {
                 result.map_err(|e| exec_datafusion_err!("source {}: {e}", scan.origin))
             });
             let (schema, inner) = (node.schema.clone(), stream.build());
-            Ok::<_, datafusion::error::DataFusionError>(futures::StreamExt::map(inner, move |batch| rename(batch?, &schema)))
+            Ok::<_, datafusion::error::DataFusionError>(futures::StreamExt::map(inner, move |batch| {
+                let batch = rename(batch?, &schema)?;
+                output.add(batch.num_rows());
+                Ok(batch)
+            }))
         };
         let stream = futures::TryStreamExt::try_flatten(futures::stream::once(start));
         Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.schema.clone(), stream)))
@@ -391,7 +387,7 @@ impl ExecutionPlan for RemoteExec {
 }
 
 /// `SELECT 1`, when only the number of rows matters.
-fn one() -> Column {
+pub fn one() -> Column {
     Column {
         name: "one".into(),
         real: None,

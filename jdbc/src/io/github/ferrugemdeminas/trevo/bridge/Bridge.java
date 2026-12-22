@@ -98,10 +98,17 @@ public final class Bridge {
                 databases.get(in.readInt()).columns(text(in), out);
                 break;
             case QUERY: {
-                Rows found = new Rows(databases.get(in.readInt()), in);
-                int id = ids.incrementAndGet();
+                Database database = databases.get(in.readInt());
+                int id = in.readInt();
+                Rows found = new Rows(database, in);
+                // Before it runs, so that it can be cancelled.
                 rows.put(id, found);
-                out.writeInt(id);
+                try {
+                    found.start();
+                } catch (SQLException | RuntimeException e) {
+                    rows.remove(id);
+                    throw e;
+                }
                 break;
             }
             case FETCH: {

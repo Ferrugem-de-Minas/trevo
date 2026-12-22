@@ -174,6 +174,8 @@ final class Database {
     }
 
     void tables(DataOutputStream out) throws SQLException, IOException {
+        // The driver of Cassandra learns about new tables late, except in a new connection.
+        if (!transactions) close();
         Connection connection = borrow(false);
         try {
             DatabaseMetaData meta = connection.getMetaData();

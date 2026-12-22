@@ -11,5 +11,6 @@ mod functions;
 mod memory;
 pub mod native;
 pub mod ports;
+mod readings;
 pub mod scan;
 mod writes;

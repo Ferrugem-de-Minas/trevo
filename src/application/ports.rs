@@ -69,6 +69,9 @@ pub struct Settings {
     pub memory_limit_mb: usize,
     /// Whether joins and aggregations over a single source may run there.
     pub run_at_source: bool,
+    /// How long each database may take to count rows for EXPLAIN. Zero uses only
+    /// the statistics it already has.
+    pub explain: std::time::Duration,
     /// How long a result may be reused. Zero turns it off.
     pub cache: std::time::Duration,
     pub functions: BTreeMap<String, FunctionSettings>,
@@ -150,6 +153,12 @@ pub trait Source: Send + Sync + std::fmt::Debug {
     /// How many rows the database expects a `request` to give, without running it.
     async fn estimate(&self, _request: &str) -> Option<u64> {
         None
+    }
+
+    /// How many different values each column of a table has, by its real name,
+    /// if the database already knows.
+    async fn distinct(&self, _table: &Table) -> BTreeMap<String, u64> {
+        BTreeMap::new()
     }
 
     /// Starts a transaction. Only called for sources that the user made writable.

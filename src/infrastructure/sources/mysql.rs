@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -154,6 +155,17 @@ impl Source for Mysql {
             total *= rows as f64 * kept / 100.0;
         }
         Some(total.ceil() as u64)
+    }
+
+    async fn distinct(&self, table: &Table) -> BTreeMap<String, u64> {
+        // Only the columns that start an index.
+        let sql = "select convert(column_name using utf8mb4), cast(max(cardinality) as signed) from information_schema.statistics
+                   where table_schema = ? and table_name = ? and seq_in_index = 1 and cardinality > 0 group by column_name";
+        let Ok(mut conn) = self.connect().await else { return BTreeMap::new() };
+        let query = sqlx::query(sql).persistent(false).bind(&table.schema).bind(&table.name);
+        let rows = query.fetch_all(&mut conn).await.unwrap_or_default();
+        let _ = conn.close().await;
+        rows.iter().filter_map(|r| Some((r.try_get(0).ok()?, r.try_get::<i64, _>(1).ok()? as u64))).collect()
     }
 
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {

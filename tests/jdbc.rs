@@ -138,3 +138,39 @@ async fn writes() {
         assert_eq!(rows(e, &format!("select count(*) from {t}")).await, ["4"], "{s}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_estimates_each_step() {
+    let Some((e, apart)) = sessions("estima").await else { return };
+    let mut wrong = vec![];
+    for s in SOURCES {
+        for sql in [
+            format!("select * from {s}.tipos where id < 3"),
+            format!("select b, count(*) from {s}.tipos group by b"),
+            format!("select a.id from {s}.tipos a join {s}.tipos b on a.i8 = b.i8 where b.f8 > 0"),
+            format!("select a.id from {s}.tipos a join h2.tipos b on a.id = b.id and b.vc = 'abc'"),
+            format!("select a from remote('{s}', 'select id + 1 as \"a\" from tipos') where a > 3"),
+        ] {
+            wrong.extend(common::estimates_agree(&e, &sql, 2.0).await);
+            wrong.extend(common::estimates_agree(&apart, &sql, 2.0).await);
+            let text = rows(&e, &format!("explain {sql}")).await.join("\n");
+            assert!(!text.contains("rows=?"), "{text}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A count that takes too long stops in the database too, not only here.
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_gives_up_on_a_long_count() {
+    let Some((e, _)) = sessions("demora").await else { return };
+    let start = std::time::Instant::now();
+    let sql = "explain select x from remote('h2', 'select x from system_range(1, 1000000000000) where x % 7 = 9')";
+    let text = rows(&e, sql).await.join("\n");
+    assert!(text.contains("reading h2: rows=?"), "{text}");
+    assert!((4..12).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let running = "select n from remote('h2', 'select count(*) as \"n\" from information_schema.sessions
+                   where executing_statement like ''%system_range(1, 1000000000000)%'' and executing_statement not like ''%sessions%''')";
+    assert_eq!(rows(&e, running).await, ["0"]);
+}

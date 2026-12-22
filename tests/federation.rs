@@ -328,19 +328,49 @@ async fn native_expressions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn explain_estimates_each_step() {
-    let Some(e) = engine("").await else { return };
-    let sql = "explain select c.nome, count(*) from crm.clientes c join vendas.pedidos p on p.cliente_id = c.id where p.id < 1000 group by 1";
-    let batches = common::run(&e, sql, vec![]).await.unwrap();
-    let all = common::text(&batches);
-    let estimate = all.last().unwrap();
-    assert!(estimate.starts_with("estimate|rows: "), "{estimate}");
-    let rows_of = |step: &str| {
-        let line = estimate.lines().find(|l| l.contains(step)).unwrap_or_else(|| panic!("no {step} in {estimate}"));
-        line.split("rows=").nth(1).unwrap().split(", ").next().unwrap().replace(',', "").parse::<u64>().unwrap()
-    };
-    assert_eq!(rows_of("reading crm"), 4);
-    // PostgreSQL knows that the condition keeps about 1000 rows.
-    let read = rows_of("reading vendas");
-    assert!((500..2000).contains(&read), "{estimate}");
-    assert_eq!(rows_of("HashJoin"), read, "{estimate}");
+    let (Some(e), Some(apart)) = (engine("").await, engine_apart().await) else { return };
+    let mut wrong = vec![];
+    for sql in [
+        "select * from vendas.pedidos where id < 1000",
+        "select c.nome, count(*) from crm.clientes c join vendas.pedidos p on p.cliente_id = c.id where p.id > 9 group by 1",
+        "select c.nome from crm.clientes c join eventos.acessos a on a.cliente_id = c.id join metas.metas m on m.cliente_id = c.id",
+        "select c.nome, p.id from crm.clientes c left join vendas.pedidos p on p.cliente_id = c.id and p.id < 100",
+        "select p.id from vendas.pedidos p where not exists (select 1 from eventos.acessos a where a.cliente_id = p.cliente_id)",
+        "select p.id from vendas.pedidos p where p.cliente_id in (select cliente_id from metas.metas)",
+        "select cliente_id, count(*) from vendas.pedidos group by 1 order by 2 desc limit 5",
+        "select pagina, count(*) from eventos.acessos where ms < 1000 group by 1",
+        "select count(*) from vendas.pedidos p join eventos.acessos a on a.cliente_id = p.cliente_id where a.cliente_id < 20000",
+        "select id % 7, count(*) from vendas.pedidos group by 1",
+        "select distinct cliente_id from vendas.pedidos union all select cliente_id from metas.metas",
+        "select t.v, p.id from (values (1), (2), (3), (4), (5)) t(v) cross join (select id from vendas.pedidos where id <= 30) p",
+        "select * from vendas.vazia",
+        "select np('p', 'id % 7'), count(*) from vendas.pedidos p where np('p', 'id % 3') = 1 group by 1",
+    ] {
+        wrong.extend(common::estimates_agree(&e, sql, 2.0).await);
+        wrong.extend(common::estimates_agree(&apart, sql, 2.0).await);
+    }
+    // Here the total depends on the customer, and nobody can guess that.
+    let related =
+        "select c.nome, count(*) from crm.clientes c join vendas.pedidos p on p.cliente_id = c.id where p.total > 10 group by 1";
+    wrong.extend(common::estimates_agree(&apart, related, 5.0).await);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Without counting, from what each database already knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_estimates_without_counting() {
+    let apart = |toml: &str| format!("run_at_source = false\nexplain_seconds = 0\n{toml}");
+    let Some(e) = configured(apart).await else { return };
+    let mut wrong = vec![];
+    for sql in [
+        "select c.nome, count(*) from crm.clientes c join vendas.pedidos p on p.cliente_id = c.id group by 1",
+        "select cliente_id, count(*) from vendas.pedidos where id < 1000 group by 1",
+        "select * from vendas.pedidos where cliente_id = 7",
+        "select * from eventos.acessos",
+    ] {
+        wrong.extend(common::estimates_agree(&e, sql, 3.0).await);
+        let text = rows(&e, &format!("explain {sql}")).await.join("\n");
+        assert!(text.contains("(statistics)") && !text.contains("(counted)"), "{text}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

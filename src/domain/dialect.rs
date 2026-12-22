@@ -124,6 +124,31 @@ impl Dialect {
         }
     }
 
+    pub fn count_rows(self) -> &'static str {
+        match self {
+            Dialect::Clickhouse => "toInt64(count())",
+            Dialect::SqlServer => "count_big(*)",
+            _ => "count(*)",
+        }
+    }
+
+    pub fn count_filled(self, column: &str) -> String {
+        match self {
+            Dialect::Clickhouse => format!("toInt64(count({column}))"),
+            _ => format!("count({column})"),
+        }
+    }
+
+    /// Close enough is enough: this is for estimates.
+    pub fn count_distinct(self, column: &str) -> String {
+        match self {
+            Dialect::Clickhouse => format!("toInt64(uniq({column}))"),
+            // Otherwise the collation decides, and Ana is the same as ana.
+            Dialect::Mysql => format!("count(DISTINCT CAST({column} AS BINARY))"),
+            _ => format!("count(DISTINCT {column})"),
+        }
+    }
+
     pub fn many_rows_per_insert(self) -> bool {
         !matches!(self, Dialect::Oracle | Dialect::Unknown(_))
     }

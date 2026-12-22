@@ -197,16 +197,6 @@ impl Source for Clickhouse {
         Ok(rows.iter().map(|r| column(str_at(r, 0), str_at(r, 1))).collect())
     }
 
-    async fn estimate(&self, sql: &str) -> Option<u64> {
-        // It tells how many rows it reads, which is only what it gives when nothing changes them.
-        if [" WHERE ", " GROUP BY ", " LIMIT ", " JOIN "].iter().any(|w| sql.contains(w)) {
-            return None;
-        }
-        let rows = self.json_rows(&format!("EXPLAIN ESTIMATE {sql}")).await.ok()?;
-        let read = rows.iter().filter_map(|r| r.get(3).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())));
-        Some(read.sum()).filter(|n| *n > 0)
-    }
-
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         Ok(Box::new(Direct(self.clone())))
     }

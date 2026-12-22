@@ -34,6 +34,8 @@ pub struct Engine {
     ctx: SessionContext,
     /// The same, for queries whose joins don't fit in memory.
     spilling: SessionContext,
+    /// How long EXPLAIN lets each database count.
+    counting: std::time::Duration,
     pub members: Arc<Members>,
     connector: Arc<dyn Connect>,
     settings: Mutex<BTreeMap<String, SourceSettings>>,
@@ -89,7 +91,7 @@ impl Engine {
         // Joins keep the smaller side whole, and send its keys to the other
         // database. Splitting it in partitions would make that filter untranslatable.
         options.repartition_joins = false;
-        options.hash_join_inlist_pushdown_max_distinct_values = 5000;
+        options.hash_join_inlist_pushdown_max_distinct_values = estimates::MAX_KEYS;
         options.hash_join_inlist_pushdown_max_size = 1024 * 1024;
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::new(Memory::new(config.memory_limit_mb.saturating_mul(1024 * 1024))))
@@ -115,6 +117,7 @@ impl Engine {
             options.execution.sort_spill_reservation_bytes.min(config.memory_limit_mb * 1024 * 1024 / 32);
         Ok(Self {
             spilling: SessionContext::new_with_state(other),
+            counting: config.explain,
             ctx,
             members,
             connector,
@@ -288,7 +291,7 @@ impl Engine {
                 return None;
             }
             // Without them the explanation is still worth something.
-            let text = estimates::describe(&state.create_physical_plan(&query).await.ok()?).await.ok()?;
+            let text = estimates::describe(&state.create_physical_plan(&query).await.ok()?, self.counting).await.ok()?;
             let column = |text: &str| Arc::new(StringArray::from(vec![text])) as ArrayRef;
             RecordBatch::try_new(schema.clone(), vec![column("estimate"), column(&text)]).ok()
         };

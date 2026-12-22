@@ -149,3 +149,50 @@ pub async fn sources_agree(e: &Engine, apart: &Engine, tables: &[&'static str]) 
     assert!(wrong.is_empty(), "{} of {total}\n{}", wrong.len(), wrong.join("\n"));
     total
 }
+
+/// Each step of EXPLAIN against what really came out of it. An estimate may be
+/// wrong by the factor given, and small numbers by a few rows.
+/// Gives the wrong steps.
+pub async fn estimates_agree(e: &Engine, sql: &str, factor: f64) -> Vec<String> {
+    let number = |text: &str| -> f64 {
+        let mut parts = text.split(' ');
+        let n: f64 = parts.next().unwrap().replace(',', "").parse().unwrap_or(f64::NAN);
+        n * match parts.next() {
+            Some("K") => 1e3,
+            Some("M") => 1e6,
+            _ => 1.0,
+        }
+    };
+    let last = |rows: Vec<String>| rows.into_iter().next_back().unwrap();
+    let estimate = last(rows(e, &format!("explain {sql}")).await);
+    let real = last(rows(e, &format!("explain analyze {sql}")).await);
+    let steps: Vec<(&str, f64)> = estimate
+        .lines()
+        .filter_map(|l| l.split_once(": rows="))
+        .map(|(name, rest)| (name.trim(), number(rest.split(", cost").next().unwrap())))
+        .collect();
+    let found = real.split("metrics=[").skip(1).map(|m| match m.strip_prefix("output_rows=") {
+        Some(rest) => number(rest.split([',', ']']).next().unwrap()),
+        None => f64::NAN,
+    });
+    let found = found.collect::<Vec<_>>();
+    assert_eq!(steps.len(), found.len(), "{sql}\n{estimate}\n{real}");
+    let mut wrong = vec![];
+    for (i, ((name, guess), real_rows)) in steps.iter().zip(&found).enumerate() {
+        // Some steps don't count.
+        if real_rows.is_nan() {
+            continue;
+        }
+        // How the threads share the work, and so the groups that several of them find, changes every time.
+        let shared = *name == "Repartition" || i > 0 && steps[i - 1].0 == "Repartition";
+        let factor = if shared { factor.max(4.5) } else { factor };
+        let close = (guess - real_rows).abs() <= 3.0 || (guess / real_rows <= factor && real_rows / guess <= factor);
+        if !close {
+            wrong.push(format!("{name}: {guess} instead of {real_rows}"));
+        }
+    }
+    if !wrong.is_empty() {
+        wrong.push(format!("{sql}\n{estimate}\n{real}\n"));
+    }
+    wrong
+}

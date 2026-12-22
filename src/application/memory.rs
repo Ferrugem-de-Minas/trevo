@@ -47,7 +47,7 @@ impl MemoryPool for Memory {
         }
         let limit = if reservation.consumer().can_spill() { self.limit - self.limit / 8 } else { self.limit };
         let grown = |used: usize| used.checked_add(additional).filter(|n| *n <= limit);
-        let result = self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, grown);
+        let result = self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, grown);
         result.map(|_| ()).map_err(|used| {
             let name = reservation.consumer().name();
             resources_datafusion_err!("{name} needs {additional} more bytes, and {used} of {limit} are in use")

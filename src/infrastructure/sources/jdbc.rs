@@ -197,12 +197,36 @@ impl Jdbc {
         message
     }
 
+    /// Two names and a number from the catalog of the database, or nothing if it refuses.
+    async fn remembered(&self, sql: &str) -> Vec<(String, String, u64)> {
+        let of = |ty| json::column(String::new(), String::new(), ty, "");
+        let (send, mut receive) =
+            tokio::sync::mpsc::channel::<datafusion::error::Result<datafusion::arrow::array::RecordBatch>>(4);
+        let columns = [of(ColType::Text), of(ColType::Text), of(ColType::Int64)];
+        let mut found = vec![];
+        let reading = async {
+            while let Some(Ok(batch)) = receive.recv().await {
+                for row in 0..batch.num_rows() {
+                    let cell = |i: usize| value(batch.column(i).as_ref(), row, columns[i].ty());
+                    if let (Value::Text(a), Value::Text(b), Value::Int(n)) = (cell(0), cell(1), cell(2)) {
+                        found.push((a, b, n.max(0) as u64));
+                    }
+                }
+            }
+        };
+        let (_, _) = futures::future::join(self.stream(sql, &columns, send), reading).await;
+        found
+    }
+
     async fn call(&self, operation: u8, args: impl Fn(&mut Vec<u8>)) -> Answer {
         let mut message = self.open().await?.handle.to_be_bytes().to_vec();
         args(&mut message);
         self.bridge.call(operation, &message).await.map_err(|e| self.discreet(e))
     }
 }
+
+/// Far from the numbers that the bridge gives to transactions.
+static NEXT_CURSOR: AtomicU32 = AtomicU32::new(1 << 31);
 
 /// `NAME` -> `name`, when the database folds names to uppercase.
 fn lower(name: &str, uppercase: bool) -> Option<String> {
@@ -317,7 +341,50 @@ impl Source for Jdbc {
             let name = if taken { name } else { folded };
             tables.push(Table { schema, name, relation: Some(relation), is_view, rows: None, columns });
         }
+        // Without this the query planner is blind, but still works.
+        let sizes = self.remembered(match known.dialect {
+            Dialect::Oracle => "select owner, table_name, num_rows from all_tables where num_rows is not null",
+            Dialect::SqlServer => {
+                "select s.name, t.name, sum(p.rows) from sys.tables t join sys.schemas s on s.schema_id = t.schema_id
+                 join sys.partitions p on p.object_id = t.object_id and p.index_id in (0, 1) group by s.name, t.name"
+            }
+            Dialect::Ansi if known.product.starts_with("DB2") => {
+                "select rtrim(tabschema), tabname, card from syscat.tables where card >= 0"
+            }
+            _ => return Ok(tables),
+        });
+        let q = known.dialect;
+        for (schema, name, rows) in sizes.await {
+            let relation = format!("{}.{}", q.quote(&schema), q.quote(&name));
+            let table = tables.iter_mut().find(|t| t.relation.as_ref() == Some(&relation));
+            table.into_iter().for_each(|t| t.rows = Some(rows));
+        }
         Ok(tables)
+    }
+
+    async fn distinct(&self, table: &Table) -> BTreeMap<String, u64> {
+        let Some(known) = self.known.get() else { return BTreeMap::new() };
+        let relation = table.relation.clone().unwrap_or_default().replace('\'', "''");
+        // The catalog knows schema and table by their own names, which only `relation` has.
+        let same = |schema: &str, name: &str| format!("'{relation}' = '\"' || {schema} || '\".\"' || {name} || '\"'");
+        let sql = match known.dialect {
+            Dialect::Oracle => format!(
+                "select column_name, column_name, num_distinct from all_tab_col_statistics where num_distinct > 0 and {}",
+                same("owner", "table_name")
+            ),
+            Dialect::Ansi if known.product.starts_with("DB2") => {
+                format!("select colname, colname, colcard from syscat.columns where colcard > 0 and {}", same("rtrim(tabschema)", "tabname"))
+            }
+            Dialect::SqlServer => format!(
+                "select c.name, c.name, cast(max(h.n) as bigint) from sys.stats s
+                 join sys.stats_columns k on k.object_id = s.object_id and k.stats_id = s.stats_id and k.stats_column_id = 1
+                 join sys.columns c on c.object_id = s.object_id and c.column_id = k.column_id
+                 cross apply (select sum(distinct_range_rows) + count(*) n from sys.dm_db_stats_histogram(s.object_id, s.stats_id)) h
+                 where s.object_id = object_id('{relation}') and h.n > 0 group by c.name"
+            ),
+            _ => return BTreeMap::new(),
+        };
+        self.remembered(&sql).await.into_iter().map(|(name, _, n)| (name, n)).collect()
     }
 
     async fn describe(&self, sql: &str) -> Result<Vec<Column>, String> {
@@ -345,9 +412,16 @@ impl Source for Jdbc {
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {
+        // Chosen here, so that a query that has not answered yet can be stopped too.
+        let cursor = NEXT_CURSOR.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        self.open().await?;
+        let bridge = self.bridge.clone();
+        let guard = StopOnDrop(Some(async move {
+            let _ = bridge.call(op::CLOSE, &cursor).await;
+        }));
         let query = self.call(op::QUERY, |args| {
+            args.extend(cursor);
             put(args, sql);
-            args.extend(0u32.to_be_bytes());
             args.extend((columns.len() as u32).to_be_bytes());
             args.extend(columns.iter().map(|c| c.ty().code()));
             let by_name = self.dialect() == Dialect::Cassandra;
@@ -356,11 +430,10 @@ impl Source for Jdbc {
                 put(args, if c.map.select == "1" { "" } else { c.real.as_ref().unwrap_or(&c.name) });
             }
         });
-        let cursor = In(&query.await?).u32()?.to_be_bytes();
-        let bridge = self.bridge.clone();
-        let guard = StopOnDrop(Some(async move {
-            let _ = bridge.call(op::CLOSE, &cursor).await;
-        }));
+        if let Err(e) = query.await {
+            guard.finished();
+            return Err(e);
+        }
         loop {
             let page = match self.bridge.call(op::FETCH, &cursor).await {
                 Ok(page) => page,

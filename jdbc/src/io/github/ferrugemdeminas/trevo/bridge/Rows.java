@@ -24,46 +24,48 @@ final class Rows {
     private static final int PAGE_BYTES = 4 << 20;
 
     private final Database database;
-    private final Connection connection;
-    private final Statement statement;
-    private final ResultSet result;
+    private final String sql;
+    private final String[] names;
+    private Connection connection;
+    /** Outside the lock, because cancelling is for when something else has it. */
+    private volatile Statement statement;
+    private volatile boolean cancelled;
+    private ResultSet result;
     private final int[] types;
     /** Where each column is in the result, or 0 when only the number of rows matters. */
     private final int[] places;
     /** The drivers that need it are also strict: a smallint is not a long for them. */
     private final boolean strict;
-    private boolean open = true;
+    private boolean open;
 
-    Rows(Database database, DataInputStream in) throws SQLException, IOException {
-        String sql = Bridge.text(in);
-        int limit = in.readInt();
+    Rows(Database database, DataInputStream in) throws IOException {
+        this.database = database;
+        sql = Bridge.text(in);
         types = new int[in.readInt()];
         for (int i = 0; i < types.length; i++) types[i] = in.readUnsignedByte();
         places = new int[types.length];
-        String[] names = new String[types.length];
-        boolean named = in.readBoolean();
+        names = new String[types.length];
+        strict = in.readBoolean();
         for (int i = 0; i < types.length; i++) {
             places[i] = i + 1;
-            if (named) names[i] = Bridge.text(in);
+            if (strict) names[i] = Bridge.text(in);
         }
-        strict = named;
-        this.database = database;
+    }
+
+    synchronized void start() throws SQLException {
         connection = database.borrow(false);
-        Statement created = null;
-        ResultSet found;
         try {
-            created = connection.createStatement();
-            created.setFetchSize(PAGE);
-            if (limit > 0) created.setMaxRows(limit);
-            found = created.executeQuery(sql);
-            for (int i = 0; named && i < places.length; i++) places[i] = names[i].isEmpty() ? 0 : found.findColumn(names[i]);
-        } catch (SQLException e) {
-            Database.quietly(created);
+            statement = connection.createStatement();
+            statement.setFetchSize(PAGE);
+            if (cancelled) throw new SQLException("the query was cancelled");
+            result = statement.executeQuery(sql);
+            for (int i = 0; strict && i < places.length; i++) places[i] = names[i].isEmpty() ? 0 : result.findColumn(names[i]);
+            open = true;
+        } catch (SQLException | RuntimeException e) {
+            Database.quietly(statement);
             database.giveBack(connection);
             throw e;
         }
-        statement = created;
-        result = found;
     }
 
     /** Writes the next rows. False when there are no more, and the result is closed. */
@@ -105,7 +107,9 @@ final class Rows {
     void cancel() {
         try {
             // Without the lock: a page may be on its way.
-            statement.cancel();
+            cancelled = true;
+            Statement running = statement;
+            if (running != null) running.cancel();
         } catch (SQLException | LinkageError e) {
             // Not every driver can.
         }

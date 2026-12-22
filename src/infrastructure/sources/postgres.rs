@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -140,6 +141,17 @@ impl Source for Postgres {
         let _ = conn.close().await;
         // Seq Scan on orders  (cost=0.00..18.50 rows=850 width=64)
         plan.split(" rows=").nth(1)?.split(' ').next()?.parse().ok()
+    }
+
+    async fn distinct(&self, table: &Table) -> BTreeMap<String, u64> {
+        let sql = "select s.attname::text, (case when s.n_distinct < 0 then -s.n_distinct * greatest(c.reltuples, 0) else s.n_distinct end)::float8
+                   from pg_stats s join pg_namespace n on n.nspname = s.schemaname
+                   join pg_class c on c.relnamespace = n.oid and c.relname = s.tablename where s.schemaname = $1 and s.tablename = $2";
+        let Ok(mut conn) = self.connect().await else { return BTreeMap::new() };
+        let query = sqlx::query(sql).persistent(false).bind(&table.schema).bind(&table.name);
+        let rows = query.fetch_all(&mut conn).await.unwrap_or_default();
+        let _ = conn.close().await;
+        rows.iter().map(|r| (r.get(0), r.get::<f64, _>(1) as u64)).filter(|(_, n)| *n > 0).collect()
     }
 
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {

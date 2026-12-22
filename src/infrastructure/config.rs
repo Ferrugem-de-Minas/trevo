@@ -25,6 +25,10 @@ pub struct Config {
     /// asking the databases again. A write through Trevo forgets everything.
     #[serde(default)]
     pub cache_seconds: u64,
+    /// How long each database may take to count rows for EXPLAIN. Zero uses only
+    /// the statistics that it already has.
+    #[serde(default = "default_explain")]
+    pub explain_seconds: u64,
     /// `margin = "($1 - $2) / $1"`
     #[serde(default)]
     pub functions: BTreeMap<String, Function>,
@@ -100,6 +104,7 @@ impl Config {
                 _ => match key.as_str() {
                     "memory_limit_mb" => config.memory_limit_mb = value.trim().parse().map_err(|_| bad())?,
                     "cache_seconds" => config.cache_seconds = value.trim().parse().map_err(|_| bad())?,
+                    "explain_seconds" => config.explain_seconds = value.trim().parse().map_err(|_| bad())?,
                     "run_at_source" => config.run_at_source = value.trim().parse().map_err(|_| bad())?,
                     _ => return Err(format!("unknown property {key}")),
                 },
@@ -115,7 +120,14 @@ impl Config {
 
     /// Only sources; the rest as it is when the file says nothing.
     pub fn of(sources: BTreeMap<String, Entry>) -> Self {
-        Self { sources, memory_limit_mb: DEFAULT_MEMORY_MB, run_at_source: true, cache_seconds: 0, functions: BTreeMap::new() }
+        Self {
+            sources,
+            memory_limit_mb: DEFAULT_MEMORY_MB,
+            run_at_source: true,
+            cache_seconds: 0,
+            explain_seconds: default_explain(),
+            functions: BTreeMap::new(),
+        }
     }
 }
 
@@ -169,6 +181,10 @@ fn yes() -> bool {
     true
 }
 
+fn default_explain() -> u64 {
+    5
+}
+
 fn default_memory() -> usize {
     DEFAULT_MEMORY_MB
 }
@@ -202,6 +218,7 @@ impl Config {
             sources,
             memory_limit_mb: self.memory_limit_mb,
             run_at_source: self.run_at_source,
+            explain: std::time::Duration::from_secs(self.explain_seconds),
             cache: std::time::Duration::from_secs(self.cache_seconds),
             functions,
         })

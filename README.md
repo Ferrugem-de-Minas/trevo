@@ -68,8 +68,10 @@ Trevo sends to each database what it can and does the rest itself:
 - **Whole queries.** When everything is in the same database, it does the joins, the aggregations, the ORDER BY and the
   LIMIT by itself, as long as that can't change the result.
 
-`explain analyze select …` shows what each database received. `explain select …`, without running the query, also estimates how many rows
-come out of each step; the databases say what they expect, and the steps of Trevo are rough guesses. `run_at_source = false`, at the top of `trevo.toml`, takes
+`explain analyze select …` shows what each database received. `explain select …` estimates, without
+running the query, how many rows come out of each step and how many Trevo handles until there. For that, each database counts what it would
+send, for at most 5 seconds; for tables beyond 5 million rows, Trevo uses the statistics that the database keeps. `explain_seconds = 0`, at the
+top of the file, turns the counting off. A condition that only Trevo can check, such as a `like '%x%'`, is still a guess. `run_at_source = false`, at the top of `trevo.toml`, takes
 the joins and aggregations off the databases.
 
 To write a query in the SQL of the database itself, use `remote()`. Its result can be joined like any table:
