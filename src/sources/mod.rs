@@ -124,10 +124,7 @@ async fn pump<R: Cells>(
             return Ok(false);
         }
     }
-    if batch.rows > 0 && out.send(Ok(batch.finish()?)).await.is_err() {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(batch.rows == 0 || out.send(Ok(batch.finish()?)).await.is_ok())
 }
 
 /// `numeric(10,2)` -> `(10, 2)`.
