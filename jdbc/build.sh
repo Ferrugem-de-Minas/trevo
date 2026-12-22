@@ -18,7 +18,7 @@ javac --release 11 -Xlint:all -Werror -encoding UTF-8 -d dist/classes @dist/sour
 cp -r jdbc/resources/. dist/classes/
 mkdir -p dist/classes/META-INF
 cp LICENSE NOTICE dist/classes/META-INF/
-python3 jdbc/licenses.py > dist/classes/META-INF/THIRD_PARTY_LICENSES.txt
+"$(command -v python3 || command -v python)" jdbc/licenses.py > dist/classes/META-INF/THIRD_PARTY_LICENSES.txt
 cp -r dist/native dist/classes/native
 printf 'Implementation-Title: Trevo JDBC\nImplementation-Version: %s\n' "$version" > dist/manifest.txt
 jar --create --file "dist/trevo-jdbc-$version.jar" --manifest dist/manifest.txt -C dist/classes .
