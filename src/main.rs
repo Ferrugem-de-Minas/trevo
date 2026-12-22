@@ -2,7 +2,9 @@ use std::process::ExitCode;
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use futures::StreamExt;
-use trevo::{config::Config, engine, protocol, sources};
+use trevo::application::engine::{self, Engine};
+use trevo::infrastructure::{config::Config, sources};
+use trevo::interface::protocol;
 
 const USAGE: &str = "Trevo: one SQL query across several databases
 
@@ -38,7 +40,7 @@ async fn main() -> ExitCode {
 
 async fn query(path: &str, sql: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {path}: {e}"))?;
-    let engine = engine::Engine::open(&Config::from_toml(&text)?).await?;
+    let engine = Engine::open(&Config::from_toml(&text)?, &sources::Connector).await?;
     for m in engine.members.values() {
         if let Err(e) = &m.tables {
             eprintln!("warning: source {} is unavailable: {e}", m.name);

@@ -5,7 +5,6 @@ use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow};
 use sqlx::{Column as _, Connection, Executor, Row, Statement};
 
 use super::*;
-use crate::types::{ColType, Filter, WIDE_DECIMAL};
 
 #[derive(Debug)]
 pub struct Postgres {
@@ -30,43 +29,39 @@ impl Postgres {
     }
 }
 
-fn column(name: String, native: String, nullable: bool, pk: Option<u16>) -> Column {
-    let q = Q.quote(&name);
+/// `exact` is false when texts that differ may be equal for the column, or when that is unknown.
+fn column(name: String, native: String, nullable: bool, pk: Option<u16>, exact: bool) -> Column {
     let base = native.split('(').next().unwrap_or_default().trim_end();
     let with_zone = native.ends_with("with time zone");
-    let expr = Filter::Expr(q.clone());
-    let (ty, select, filter) = match base {
-        "boolean" => (ColType::Bool, format!("{q}::int::int8"), expr),
-        "smallint" => (ColType::Int16, format!("{q}::int8"), expr),
-        "integer" => (ColType::Int32, format!("{q}::int8"), expr),
-        "bigint" | "oid" => (ColType::Int64, format!("{q}::int8"), expr),
+    let same = |ty, select: &str| Mapping::new(ty, &select.replace("{}", X), Filter::Expr(X.into()), Key::plain());
+    let opaque = |ty, select: &str| Mapping::opaque(ty, &select.replace("{}", X));
+    let map = match base {
+        "boolean" => same(ColType::Bool, "{}::int::int8"),
+        "smallint" => same(ColType::Int16, "{}::int8"),
+        "integer" => same(ColType::Int32, "{}::int8"),
+        "bigint" | "oid" => same(ColType::Int64, "{}::int8"),
         // A float4 compared with a float8 constant rarely matches.
-        "real" => (ColType::Float32, format!("{q}::float8"), Filter::No),
-        "double precision" => (ColType::Float64, q.clone(), expr),
-        "numeric" => {
-            let args = type_args(&native);
-            match args[..] {
-                [p, s] if (1..=76).contains(&p) && (0..=p).contains(&s) => {
-                    (ColType::Decimal(p as u8, s as i8), format!("{q}::text"), expr)
-                }
-                // Trevo rounds these, so the database has to compare the rounded value.
-                _ => (WIDE_DECIMAL, format!("{q}::text"), Filter::Expr(format!("round({q}, 20)"))),
-            }
-        }
-        "date" => (ColType::Date, format!("({q} - DATE '1970-01-01')::int8"), expr),
+        "real" => opaque(ColType::Float32, "{}::float8"),
+        "double precision" => Mapping { key: None, ..same(ColType::Float64, "{}") },
+        "numeric" => match type_args(&native)[..] {
+            [p, s] if (1..=76).contains(&p) && (0..=p).contains(&s) => same(ColType::Decimal(p as u8, s as i8), "{}::text"),
+            // Trevo rounds these, so the database has to compare the rounded value.
+            _ => Mapping::new(WIDE_DECIMAL, &format!("{X}::text"), Filter::Expr(format!("round({X}, 20)")), None),
+        },
+        "date" => same(ColType::Date, "({} - DATE '1970-01-01')::int8"),
         "timestamp" | "timestamp without time zone" | "timestamp with time zone" => {
-            let ty = if with_zone { ColType::TimestampTz } else { ColType::Timestamp };
-            (ty, format!("(extract(epoch from {q}) * 1000000)::int8"), expr)
+            same(if with_zone { ColType::TimestampTz } else { ColType::Timestamp }, "(extract(epoch from {}) * 1000000)::int8")
         }
-        "time" | "time without time zone" if !with_zone => {
-            (ColType::Time, format!("(extract(epoch from {q}) * 1000000)::int8"), Filter::No)
+        "time" | "time without time zone" if !with_zone => opaque(ColType::Time, "(extract(epoch from {}) * 1000000)::int8"),
+        "bytea" => opaque(ColType::Binary, "{}"),
+        "text" | "character varying" | "name" if exact => same(ColType::Text, "{}::text"),
+        "text" | "character varying" | "character" | "name" | "citext" => {
+            Mapping { key: None, ..same(ColType::Text, "{}::text") }
         }
-        "bytea" => (ColType::Binary, q.clone(), Filter::No),
-        "text" | "character varying" | "character" | "name" | "citext" => (ColType::Text, format!("{q}::text"), expr),
-        "uuid" => (ColType::Text, format!("{q}::text"), Filter::Uuid(q.clone())),
-        _ => (ColType::Text, format!("{q}::text"), Filter::No),
+        "uuid" => Mapping { filter: Filter::Uuid(X.into()), ..same(ColType::Text, "{}::text") },
+        _ => opaque(ColType::Text, "{}::text"),
     };
-    Column { name, ty, native, nullable, pk, select, filter, null_filter: true }
+    Column { name, native, nullable, pk, map }
 }
 
 const TABLES: &str = "
@@ -74,7 +69,9 @@ select n.nspname::text, c.relname::text, c.relkind in ('v', 'm'), c.reltuples::f
        case when t.typtype = 'd' then format_type(t.typbasetype, t.typtypmod)
             else format_type(a.atttypid, a.atttypmod) end,
        not a.attnotnull,
-       array_position(string_to_array(i.indkey::text, ' '), a.attnum::text)::int
+       array_position(string_to_array(i.indkey::text, ' '), a.attnum::text)::int,
+       -- Through JSON because the column only exists since PostgreSQL 12.
+       coalesce((select (to_jsonb(l) ->> 'collisdeterministic')::bool from pg_collation l where l.oid = a.attcollation), true)
 from pg_class c
 join pg_namespace n on n.oid = c.relnamespace
 join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
@@ -91,6 +88,10 @@ impl Source for Postgres {
         Q
     }
 
+    fn product(&self) -> String {
+        "PostgreSQL".into()
+    }
+
     fn default_schema(&self) -> String {
         "public".into()
     }
@@ -103,7 +104,7 @@ impl Source for Postgres {
         for r in rows {
             let estimate: f64 = r.get(3);
             let pk: Option<i32> = r.get(7);
-            let col = column(r.get(4), r.get(5), r.get(6), pk.map(|p| p as u16));
+            let col = column(r.get(4), r.get(5), r.get(6), pk.map(|p| p as u16), r.get(8));
             // -1: never analyzed.
             let estimate = (estimate >= 0.0).then_some(estimate as u64);
             group(&mut tables, r.get(0), r.get(1), r.get(2), estimate, col);
@@ -125,7 +126,7 @@ impl Source for Postgres {
                 .fetch_one(&mut conn)
                 .await
                 .map_err(sql_error)?;
-            columns.push(column(name, native, true, None));
+            columns.push(column(name, native, true, None, false));
         }
         let _ = conn.close().await;
         Ok(columns)

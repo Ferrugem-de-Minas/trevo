@@ -1,0 +1,178 @@
+//! The types Trevo understands, and what it knows about a remote column.
+
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColType {
+    Bool,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Decimal(u8, i8),
+    Date,
+    Time,
+    Timestamp,
+    TimestampTz,
+    Text,
+    Binary,
+}
+
+/// For decimals whose column declares no precision: 56 integer digits, 20 decimals.
+pub const WIDE_DECIMAL: ColType = ColType::Decimal(76, 20);
+
+impl ColType {
+    pub fn arrow(self) -> DataType {
+        match self {
+            ColType::Bool => DataType::Boolean,
+            ColType::Int16 => DataType::Int16,
+            ColType::Int32 => DataType::Int32,
+            ColType::Int64 => DataType::Int64,
+            ColType::Float32 => DataType::Float32,
+            ColType::Float64 => DataType::Float64,
+            ColType::Decimal(p, s) if p <= 38 => DataType::Decimal128(p, s),
+            ColType::Decimal(p, s) => DataType::Decimal256(p, s),
+            ColType::Date => DataType::Date32,
+            ColType::Time => DataType::Time64(TimeUnit::Microsecond),
+            ColType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
+            ColType::TimestampTz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            ColType::Text => DataType::Utf8,
+            ColType::Binary => DataType::Binary,
+        }
+    }
+
+    /// The type a query result travels as; anything unusual becomes text.
+    pub fn from_arrow(t: &DataType) -> ColType {
+        match t {
+            DataType::Boolean => ColType::Bool,
+            DataType::Int8 | DataType::Int16 | DataType::UInt8 => ColType::Int16,
+            DataType::Int32 | DataType::UInt16 => ColType::Int32,
+            DataType::Int64 | DataType::UInt32 => ColType::Int64,
+            DataType::UInt64 => ColType::Decimal(20, 0),
+            DataType::Float16 | DataType::Float32 => ColType::Float32,
+            DataType::Float64 => ColType::Float64,
+            DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
+                ColType::Decimal(*p, *s)
+            }
+            DataType::Date32 => ColType::Date,
+            DataType::Time32(_) | DataType::Time64(_) => ColType::Time,
+            DataType::Date64 | DataType::Timestamp(_, None) => ColType::Timestamp,
+            DataType::Timestamp(_, Some(_)) => ColType::TimestampTz,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => ColType::Binary,
+            DataType::Dictionary(_, v) => ColType::from_arrow(v),
+            _ => ColType::Text,
+        }
+    }
+}
+
+/// The place of the column in the SQL templates of a `Mapping`.
+pub const X: &str = "\u{1}";
+
+/// Fills in a template.
+pub fn at(template: &str, column: &str) -> String {
+    template.replace(X, column)
+}
+
+/// How a column may appear in a WHERE sent to its database.
+///
+/// Trevo usually filters again, so the database may return too many rows but
+/// never too few. A column where that can't be promised gets `Filter::No`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Filter {
+    No,
+    /// Compare this SQL expression.
+    Expr(String),
+    /// The same, but only with values that are valid UUIDs: others are an error in the database.
+    Uuid(String),
+}
+
+/// A form of the column where `=` means what it means for Trevo: the same value,
+/// without collations, padding or special dates. Joins and groups can run in the
+/// database only through it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Key {
+    pub expr: String,
+    /// From that form back to an ordinary value.
+    pub back: String,
+}
+
+impl Key {
+    pub fn plain() -> Option<Key> {
+        Key::of(X)
+    }
+
+    pub fn of(expr: &str) -> Option<Key> {
+        Some(Key { expr: expr.into(), back: X.into() })
+    }
+}
+
+/// Everything that depends on the type a column has in its database. The texts
+/// are SQL templates, so that they also work for a column of a subquery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mapping {
+    pub ty: ColType,
+    /// What to SELECT so that the value arrives in the form `BatchBuilder` expects.
+    pub select: String,
+    pub filter: Filter,
+    /// False when the database may hold a value that Trevo shows as NULL.
+    pub null_filter: bool,
+    pub key: Option<Key>,
+}
+
+impl Mapping {
+    /// A type that needs no conversion and compares as usual.
+    pub fn plain(ty: ColType) -> Self {
+        Self::new(ty, X, Filter::Expr(X.into()), Key::plain())
+    }
+
+    pub fn new(ty: ColType, select: &str, filter: Filter, key: Option<Key>) -> Self {
+        Mapping { ty, select: select.into(), filter, null_filter: true, key }
+    }
+
+    /// Readable, but never compared in the database.
+    pub fn opaque(ty: ColType, select: &str) -> Self {
+        Self::new(ty, select, Filter::No, None)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub name: String,
+    /// The type as the database calls it.
+    pub native: String,
+    pub nullable: bool,
+    /// Position in the primary key, from 1.
+    pub pk: Option<u16>,
+    pub map: Mapping,
+}
+
+impl Column {
+    pub fn ty(&self) -> ColType {
+        self.map.ty
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub schema: String,
+    pub name: String,
+    pub is_view: bool,
+    pub rows: Option<u64>,
+    pub columns: Vec<Column>,
+}
+
+pub fn arrow_schema(columns: &[Column]) -> SchemaRef {
+    // Nullable even when the database says otherwise: the promise is the
+    // database's, and a wrong one would make the optimizer drop rows.
+    Arc::new(Schema::new(columns.iter().map(|c| Field::new(&c.name, c.ty().arrow(), true)).collect::<Vec<_>>()))
+}
+
+/// `numeric(10,2)` -> `[10, 2]`.
+pub fn type_args(native: &str) -> Vec<i64> {
+    let Some((_, rest)) = native.split_once('(') else { return vec![] };
+    let args = rest.split(')').next().unwrap_or_default();
+    args.split(',').filter_map(|a| a.trim().parse().ok()).collect()
+}

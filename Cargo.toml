@@ -20,6 +20,10 @@ serde_json = "1"
 toml = "0.9"
 url = "2"
 percent-encoding = "2"
+mongodb = { version = "3.11", default-features = false, features = ["rustls-tls", "bson-3", "compat-3-3-0", "dns-resolver"] }
+ring = "0.17"
+rpassword = "7"
+base64 = "0.23"
 
 # The disk of a laptop is not infinite: DataFusion with debug info takes many GB.
 [profile.dev]

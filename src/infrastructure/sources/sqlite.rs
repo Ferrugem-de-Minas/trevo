@@ -5,7 +5,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
 use sqlx::{Column as _, Connection, Executor, Row, Statement, TypeInfo, ValueRef};
 
 use super::*;
-use crate::types::{ColType, Filter};
 
 #[derive(Debug)]
 pub struct Sqlite {
@@ -67,31 +66,32 @@ fn mismatch(expected: &str, found: &str) -> String {
 }
 
 fn column(name: String, native: String, nullable: bool, pk: Option<u16>) -> Column {
-    let q = Q.quote(&name);
     let upper = native.to_uppercase();
     let has = |words: &[&str]| words.iter().any(|w| upper.contains(w));
-    let text = format!("CAST({q} AS TEXT)");
+    let text = &format!("CAST({X} AS TEXT)");
     // The + makes it an expression, so that sqlx reports the type of the value
     // and not the declared one.
-    let raw = format!("+{q}");
-    let expr = Filter::Expr(q.clone());
+    let raw = &format!("+{X}");
+    let comparable = |ty, select: &str| Mapping::new(ty, select, Filter::Expr(X.into()), None);
     // The affinity rules of SQLite, plus booleans; dates stay as the text that is stored.
-    let (ty, select, filter) = if upper.is_empty() || upper == "NULL" {
-        (ColType::Text, text, Filter::No)
+    let map = if upper.is_empty() || upper == "NULL" {
+        Mapping::opaque(ColType::Text, text)
     } else if has(&["BOOL"]) {
-        (ColType::Bool, raw, Filter::Expr(format!("({q} <> 0)")))
+        Mapping::new(ColType::Bool, raw, Filter::Expr(format!("({X} <> 0)")), None)
     } else if has(&["INT"]) {
-        (ColType::Int64, raw, expr)
+        comparable(ColType::Int64, raw)
     } else if has(&["CHAR", "CLOB", "TEXT"]) {
-        (ColType::Text, text, expr)
+        comparable(ColType::Text, text)
     } else if has(&["BLOB"]) {
-        (ColType::Binary, format!("CAST({q} AS BLOB)"), Filter::No)
+        Mapping::opaque(ColType::Binary, &format!("CAST({X} AS BLOB)"))
     } else if has(&["REAL", "FLOA", "DOUB", "DEC", "NUM"]) {
-        (ColType::Float64, raw, expr)
+        comparable(ColType::Float64, raw)
+    } else if has(&["DATE", "TIME"]) {
+        comparable(ColType::Text, text)
     } else {
-        (ColType::Text, text, if has(&["DATE", "TIME"]) { expr } else { Filter::No })
+        Mapping::opaque(ColType::Text, text)
     };
-    Column { name, ty, native, nullable, pk, select, filter, null_filter: true }
+    Column { name, native, nullable, pk, map }
 }
 
 const TABLES: &str = "
@@ -104,6 +104,10 @@ order by m.name, p.cid";
 impl Source for Sqlite {
     fn dialect(&self) -> Dialect {
         Q
+    }
+
+    fn product(&self) -> String {
+        "SQLite".into()
     }
 
     fn default_schema(&self) -> String {
@@ -143,7 +147,7 @@ impl Source for Sqlite {
                     _ => "TEXT",
                 };
                 *c = column(c.name.clone(), native.into(), true, None);
-                c.filter = Filter::No;
+                c.map.filter = Filter::No;
             }
         }
         Ok(columns)

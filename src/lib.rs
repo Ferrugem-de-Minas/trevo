@@ -1,7 +1,6 @@
-pub mod config;
-pub mod engine;
-pub mod protocol;
-mod pushdown;
-pub mod sources;
-mod table;
-mod types;
+//! Dependencies point inwards: interface and infrastructure -> application -> domain.
+
+pub mod application;
+pub mod domain;
+pub mod infrastructure;
+pub mod interface;

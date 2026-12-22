@@ -11,7 +11,6 @@ use percent_encoding::percent_decode_str;
 use url::Url;
 
 use super::*;
-use crate::types::{arrow_schema, ColType, Filter};
 
 /// ClickHouse over HTTP, which already speaks Arrow.
 pub struct Clickhouse {
@@ -107,36 +106,34 @@ fn unwrap(native: &str) -> &str {
 }
 
 fn column(name: String, native: String) -> Column {
-    let q = Q.quote(&name);
     let inner = unwrap(&native);
-    let expr = Filter::Expr(q.clone());
-    let micros = format!("toUnixTimestamp64Micro(toDateTime64({q}, 6))");
-    let (ty, select, filter) = match inner.split('(').next().unwrap_or_default() {
-        "Bool" => (ColType::Bool, q.clone(), expr),
-        "Int8" | "UInt8" | "Int16" => (ColType::Int16, format!("toInt16({q})"), expr),
-        "UInt16" | "Int32" => (ColType::Int32, format!("toInt32({q})"), expr),
-        "UInt32" | "Int64" => (ColType::Int64, format!("toInt64({q})"), expr),
-        "UInt64" => (ColType::Decimal(20, 0), format!("toDecimal128({q}, 0)"), expr),
-        "Float32" => (ColType::Float32, q.clone(), Filter::No),
+    let micros = &format!("toUnixTimestamp64Micro(toDateTime64({X}, 6))");
+    let string = &format!("toString({X})");
+    let same = |ty, select: &str| Mapping::new(ty, select, Filter::Expr(X.into()), Key::plain());
+    let map = match inner.split('(').next().unwrap_or_default() {
+        "Bool" => same(ColType::Bool, X),
+        "Int8" | "UInt8" | "Int16" => same(ColType::Int16, &format!("toInt16({X})")),
+        "UInt16" | "Int32" => same(ColType::Int32, &format!("toInt32({X})")),
+        "UInt32" | "Int64" => same(ColType::Int64, &format!("toInt64({X})")),
+        "UInt64" => same(ColType::Decimal(20, 0), &format!("toDecimal128({X}, 0)")),
+        "Float32" => Mapping::opaque(ColType::Float32, X),
         // NaN > 1 is true for Trevo and false for ClickHouse.
-        "Float64" => (ColType::Float64, q.clone(), Filter::No),
+        "Float64" => Mapping::opaque(ColType::Float64, X),
         "Decimal" => match type_args(inner)[..] {
-            [p, s] => (ColType::Decimal(p as u8, s as i8), q.clone(), expr),
-            _ => (ColType::Text, format!("toString({q})"), Filter::No),
+            [p, s] => same(ColType::Decimal(p as u8, s as i8), X),
+            _ => Mapping::opaque(ColType::Text, string),
         },
-        "Date" | "Date32" => (ColType::Date, format!("toInt32(toDate32({q}))"), expr),
-        "DateTime" => (ColType::TimestampTz, micros, expr),
-        "DateTime64" => {
-            // Beyond microseconds Trevo truncates, and an equality would miss rows.
-            let exact = type_args(inner).first().is_some_and(|p| *p <= 6);
-            (ColType::TimestampTz, micros, if exact { expr } else { Filter::No })
-        }
-        "String" => (ColType::Text, q.clone(), expr),
-        "UUID" => (ColType::Text, format!("toString({q})"), Filter::Uuid(q.clone())),
-        _ => (ColType::Text, format!("toString({q})"), Filter::No),
+        "Date" | "Date32" => same(ColType::Date, &format!("toInt32(toDate32({X}))")),
+        "DateTime" => same(ColType::TimestampTz, micros),
+        // Beyond microseconds Trevo truncates, and an equality would miss rows.
+        "DateTime64" if type_args(inner).first().is_some_and(|p| *p <= 6) => same(ColType::TimestampTz, micros),
+        "DateTime64" => Mapping::opaque(ColType::TimestampTz, micros),
+        "String" => same(ColType::Text, X),
+        "UUID" => Mapping { filter: Filter::Uuid(X.into()), ..same(ColType::Text, string) },
+        _ => Mapping::opaque(ColType::Text, string),
     };
     let nullable = native.contains("Nullable(");
-    Column { name, ty, native, nullable, pk: None, select, filter, null_filter: true }
+    Column { name, native, nullable, pk: None, map }
 }
 
 fn str_at(row: &[serde_json::Value], i: usize) -> String {
@@ -147,6 +144,10 @@ fn str_at(row: &[serde_json::Value], i: usize) -> String {
 impl Source for Clickhouse {
     fn dialect(&self) -> Dialect {
         Q
+    }
+
+    fn product(&self) -> String {
+        "ClickHouse".into()
     }
 
     fn default_schema(&self) -> String {
@@ -223,9 +224,9 @@ fn convert(
     for (i, c) in columns.iter().enumerate() {
         let array = batch.column(i);
         // 256-bit decimals arrive as such; everything else is a plain widening or reinterpretation.
-        let array = match (array.data_type(), c.ty) {
+        let array = match (array.data_type(), c.ty()) {
             (DataType::Binary, ColType::Text) => cast_with_options(array, &DataType::Utf8, &options),
-            _ => cast_with_options(array, &c.ty.arrow(), &options),
+            _ => cast_with_options(array, &c.ty().arrow(), &options),
         };
         arrays.push(array.map_err(|e| format!("column {}: {e}", c.name))?);
     }

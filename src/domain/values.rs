@@ -1,119 +1,13 @@
-//! The types Trevo understands, and how rows of any database become Arrow.
+//! How rows of any database become Arrow, and Arrow rows become values again.
 
 use std::sync::Arc;
 
 use datafusion::arrow::array::*;
-use datafusion::arrow::datatypes::{i256, DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{i256, SchemaRef};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ColType {
-    Bool,
-    Int16,
-    Int32,
-    Int64,
-    Float32,
-    Float64,
-    Decimal(u8, i8),
-    Date,
-    Time,
-    Timestamp,
-    TimestampTz,
-    Text,
-    Binary,
-}
+use super::types::{arrow_schema, ColType, Column};
 
-/// For decimals whose column declares no precision: 56 integer digits, 20 decimals.
-pub const WIDE_DECIMAL: ColType = ColType::Decimal(76, 20);
-
-impl ColType {
-    pub fn arrow(self) -> DataType {
-        match self {
-            ColType::Bool => DataType::Boolean,
-            ColType::Int16 => DataType::Int16,
-            ColType::Int32 => DataType::Int32,
-            ColType::Int64 => DataType::Int64,
-            ColType::Float32 => DataType::Float32,
-            ColType::Float64 => DataType::Float64,
-            ColType::Decimal(p, s) if p <= 38 => DataType::Decimal128(p, s),
-            ColType::Decimal(p, s) => DataType::Decimal256(p, s),
-            ColType::Date => DataType::Date32,
-            ColType::Time => DataType::Time64(TimeUnit::Microsecond),
-            ColType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, None),
-            ColType::TimestampTz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            ColType::Text => DataType::Utf8,
-            ColType::Binary => DataType::Binary,
-        }
-    }
-
-    /// The type a query result travels as; anything unusual becomes text.
-    pub fn from_arrow(t: &DataType) -> ColType {
-        match t {
-            DataType::Boolean => ColType::Bool,
-            DataType::Int8 | DataType::Int16 | DataType::UInt8 => ColType::Int16,
-            DataType::Int32 | DataType::UInt16 => ColType::Int32,
-            DataType::Int64 | DataType::UInt32 => ColType::Int64,
-            DataType::UInt64 => ColType::Decimal(20, 0),
-            DataType::Float16 | DataType::Float32 => ColType::Float32,
-            DataType::Float64 => ColType::Float64,
-            DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
-                ColType::Decimal(*p, *s)
-            }
-            DataType::Date32 => ColType::Date,
-            DataType::Time32(_) | DataType::Time64(_) => ColType::Time,
-            DataType::Date64 | DataType::Timestamp(_, None) => ColType::Timestamp,
-            DataType::Timestamp(_, Some(_)) => ColType::TimestampTz,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => ColType::Binary,
-            DataType::Dictionary(_, v) => ColType::from_arrow(v),
-            _ => ColType::Text,
-        }
-    }
-}
-
-/// How a column may appear in a WHERE sent to its database.
-///
-/// Trevo always filters again, so the database may return too many rows but
-/// never too few. A column where that can't be promised gets `Filter::No`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Filter {
-    No,
-    /// Compare this SQL expression.
-    Expr(String),
-    /// The same, but only with values that are valid UUIDs: others are an error in the database.
-    Uuid(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct Column {
-    pub name: String,
-    pub ty: ColType,
-    /// The type as the database calls it.
-    pub native: String,
-    pub nullable: bool,
-    /// Position in the primary key, from 1.
-    pub pk: Option<u16>,
-    /// What to SELECT so that the value arrives in the form `Builder` expects.
-    pub select: String,
-    pub filter: Filter,
-    /// False when the database may hold a value that Trevo shows as NULL.
-    pub null_filter: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct Table {
-    pub schema: String,
-    pub name: String,
-    pub is_view: bool,
-    pub rows: Option<u64>,
-    pub columns: Vec<Column>,
-}
-
-pub fn arrow_schema(columns: &[Column]) -> SchemaRef {
-    // Nullable even when the database says otherwise: the promise is the
-    // database's, and a wrong one would make the optimizer drop rows.
-    Arc::new(Schema::new(columns.iter().map(|c| Field::new(&c.name, c.ty.arrow(), true)).collect::<Vec<_>>()))
-}
-
-/// Access to a row of any sqlx driver, already in the transport form:
+/// Access to a row of any driver, already in the transport form:
 /// booleans, integers, dates (days) and times (microseconds) as i64; decimals as text.
 pub trait Cells {
     fn int(&self, i: usize) -> Result<Option<i64>, String>;
@@ -215,7 +109,7 @@ impl BatchBuilder {
     pub fn new(columns: &[Column]) -> Self {
         Self {
             schema: arrow_schema(columns),
-            builders: columns.iter().map(|c| Builder::new(c.ty)).collect(),
+            builders: columns.iter().map(|c| Builder::new(c.ty())).collect(),
             names: columns.iter().map(|c| c.name.clone()).collect(),
             rows: 0,
         }
@@ -233,6 +127,75 @@ impl BatchBuilder {
         let arrays = self.builders.iter_mut().map(Builder::finish).collect();
         let options = RecordBatchOptions::new().with_row_count(Some(std::mem::take(&mut self.rows)));
         RecordBatch::try_new_with_options(self.schema.clone(), arrays, &options).map_err(|e| e.to_string())
+    }
+}
+
+/// One value on its way to a database or to another process.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    /// Booleans, integers, dates (days) and times (microseconds).
+    Int(i64),
+    Float(f64),
+    /// Text and decimals.
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// The value of a row, whose array must have the type `ty.arrow()`.
+pub fn value(array: &dyn Array, row: usize, ty: ColType) -> Value {
+    use datafusion::arrow::datatypes::*;
+    if array.is_null(row) {
+        return Value::Null;
+    }
+    match ty {
+        ColType::Bool => Value::Int(array.as_boolean().value(row) as i64),
+        ColType::Int16 => Value::Int(array.as_primitive::<Int16Type>().value(row) as i64),
+        ColType::Int32 => Value::Int(array.as_primitive::<Int32Type>().value(row) as i64),
+        ColType::Int64 => Value::Int(array.as_primitive::<Int64Type>().value(row)),
+        ColType::Date => Value::Int(array.as_primitive::<Date32Type>().value(row) as i64),
+        ColType::Time => Value::Int(array.as_primitive::<Time64MicrosecondType>().value(row)),
+        ColType::Timestamp | ColType::TimestampTz => Value::Int(array.as_primitive::<TimestampMicrosecondType>().value(row)),
+        // Through text, so that 0.1 stays 0.1 in a wider column.
+        ColType::Float32 => Value::Float(array.as_primitive::<Float32Type>().value(row).to_string().parse().unwrap_or(f64::NAN)),
+        ColType::Float64 => Value::Float(array.as_primitive::<Float64Type>().value(row)),
+        ColType::Decimal(p, _) if p <= 38 => Value::Text(array.as_primitive::<Decimal128Type>().value_as_string(row)),
+        ColType::Decimal(..) => Value::Text(array.as_primitive::<Decimal256Type>().value_as_string(row)),
+        ColType::Text => Value::Text(array.as_string::<i32>().value(row).to_string()),
+        ColType::Binary => Value::Bytes(array.as_binary::<i32>().value(row).to_vec()),
+    }
+}
+
+/// A row that is already in memory.
+impl Cells for Vec<Value> {
+    fn int(&self, i: usize) -> Result<Option<i64>, String> {
+        match &self[i] {
+            Value::Null => Ok(None),
+            Value::Int(v) => Ok(Some(*v)),
+            other => Err(format!("expected a number and got {other:?}")),
+        }
+    }
+    fn float(&self, i: usize) -> Result<Option<f64>, String> {
+        match &self[i] {
+            Value::Null => Ok(None),
+            Value::Float(v) => Ok(Some(*v)),
+            Value::Int(v) => Ok(Some(*v as f64)),
+            other => Err(format!("expected a number and got {other:?}")),
+        }
+    }
+    fn text(&self, i: usize) -> Result<Option<String>, String> {
+        match &self[i] {
+            Value::Null => Ok(None),
+            Value::Text(v) => Ok(Some(v.clone())),
+            other => Err(format!("expected text and got {other:?}")),
+        }
+    }
+    fn bytes(&self, i: usize) -> Result<Option<Vec<u8>>, String> {
+        match &self[i] {
+            Value::Null => Ok(None),
+            Value::Bytes(v) => Ok(Some(v.clone())),
+            other => Err(format!("expected bytes and got {other:?}")),
+        }
     }
 }
 

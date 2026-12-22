@@ -23,9 +23,9 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
 
-use crate::pushdown::translate;
-use crate::sources::Source;
-use crate::types::{arrow_schema, Column, Table};
+use super::filters::translate;
+use super::ports::Source;
+use crate::domain::types::{arrow_schema, at, ColType, Column, Mapping, Table};
 
 /// A configured source, connected or not.
 #[derive(Debug)]
@@ -198,13 +198,19 @@ struct RemoteExec {
 
 impl RemoteExec {
     fn sql(&self) -> String {
+        let q = self.source.dialect();
         let select = if self.columns.is_empty() {
             "1".to_string()
         } else {
-            self.columns.iter().enumerate().map(|(i, c)| format!("{} AS c{i}", c.select)).collect::<Vec<_>>().join(", ")
+            self.columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{} AS c{i}", at(&c.map.select, &q.quote(&c.name))))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let columns: Vec<&Column> = self.columns.iter().collect();
-        let filters: Vec<String> = self.filters.iter().filter_map(|f| translate(f, &columns, self.source.dialect())).collect();
+        let filters: Vec<String> = self.filters.iter().filter_map(|f| translate(f, &columns, q)).collect();
         let mut sql = format!("SELECT {select} FROM {}", self.from);
         if !filters.is_empty() {
             sql.push_str(&format!(" WHERE {}", filters.join(" AND ")));
@@ -319,18 +325,7 @@ impl ExecutionPlan for RemoteExec {
 
 /// `SELECT 1`, when only the number of rows matters.
 fn one() -> Column {
-    use crate::types::{ColType, Filter};
-    let native = String::new();
-    Column {
-        name: "one".into(),
-        ty: ColType::Int64,
-        native,
-        nullable: false,
-        pk: None,
-        select: "1".into(),
-        filter: Filter::No,
-        null_filter: false,
-    }
+    Column { name: "one".into(), native: String::new(), nullable: false, pk: None, map: Mapping::opaque(ColType::Int64, "1") }
 }
 
 fn scan_schema(node: &RemoteExec) -> SchemaRef {

@@ -5,7 +5,6 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow};
 use sqlx::{Column as _, Connection, Executor, Row, Statement, TypeInfo};
 
 use super::*;
-use crate::types::{ColType, Filter};
 
 #[derive(Debug)]
 pub struct Mysql {
@@ -34,51 +33,53 @@ impl Mysql {
 }
 
 fn column(name: String, native: String, nullable: bool, pk: Option<u16>) -> Column {
-    let q = Q.quote(&name);
     let lower = native.to_lowercase();
     let base = lower.split(['(', ' ']).next().unwrap_or_default();
     let unsigned = lower.contains("unsigned");
-    let int = format!("CAST({q} AS SIGNED)");
-    let text = format!("CONVERT({q} USING utf8mb4)");
-    let expr = Filter::Expr(q.clone());
-    let mut null_filter = true;
-    let (ty, select, filter) = match base {
+    let int = &format!("CAST({X} AS SIGNED)");
+    let text = &format!("CONVERT({X} USING utf8mb4)");
+    let same = |ty, select: &str| Mapping::new(ty, select, Filter::Expr(X.into()), Key::plain());
+    let map = match base {
         // tinyint(1) is only a boolean by convention: it holds up to 127.
-        "tinyint" | "boolean" => (ColType::Int16, int, expr),
-        "smallint" if !unsigned => (ColType::Int16, int, expr),
-        "smallint" | "mediumint" | "year" => (ColType::Int32, int, expr),
-        "int" | "integer" if !unsigned => (ColType::Int32, int, expr),
-        "int" | "integer" => (ColType::Int64, int, expr),
-        "bigint" if !unsigned => (ColType::Int64, int, expr),
-        "bigint" => (ColType::Decimal(20, 0), text, expr),
+        "tinyint" | "boolean" => same(ColType::Int16, int),
+        "smallint" if !unsigned => same(ColType::Int16, int),
+        "smallint" | "mediumint" | "year" => same(ColType::Int32, int),
+        "int" | "integer" if !unsigned => same(ColType::Int32, int),
+        "int" | "integer" => same(ColType::Int64, int),
+        "bigint" if !unsigned => same(ColType::Int64, int),
+        "bigint" => same(ColType::Decimal(20, 0), text),
         "decimal" | "numeric" => match type_args(&lower)[..] {
-            [p, s] => (ColType::Decimal(p as u8, s as i8), text, expr),
+            [p, s] => same(ColType::Decimal(p as u8, s as i8), text),
             // Result of a query, where the server's limits are all that is known.
-            _ => (ColType::Decimal(65, 30), text, expr),
+            _ => same(ColType::Decimal(65, 30), text),
         },
-        "float" => (ColType::Float32, format!("({q} + 0e0)"), Filter::No),
-        "double" | "real" => (ColType::Float64, format!("({q} + 0e0)"), expr),
-        "bit" if type_args(&lower) == [1] => (ColType::Bool, int, Filter::No),
-        "bit" => (ColType::Decimal(20, 0), format!("CONVERT(CAST({q} AS UNSIGNED) USING utf8mb4)"), Filter::No),
+        "float" => Mapping::opaque(ColType::Float32, &format!("({X} + 0e0)")),
+        "double" | "real" => Mapping { key: None, ..same(ColType::Float64, &format!("({X} + 0e0)")) },
+        "bit" if type_args(&lower) == [1] => Mapping::opaque(ColType::Bool, int),
+        "bit" => Mapping::opaque(ColType::Decimal(20, 0), &format!("CONVERT(CAST({X} AS UNSIGNED) USING utf8mb4)")),
         // '0000-00-00' has no place in a calendar and arrives as NULL.
         "date" => {
-            null_filter = false;
-            (ColType::Date, format!("DATEDIFF({q}, '1970-01-01')"), expr)
+            let map = same(ColType::Date, &format!("DATEDIFF({X}, '1970-01-01')"));
+            Mapping { null_filter: false, key: None, ..map }
         }
         "datetime" | "timestamp" => {
-            null_filter = false;
             let ty = if base == "datetime" { ColType::Timestamp } else { ColType::TimestampTz };
-            (ty, format!("TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', {q})"), expr)
+            let map = same(ty, &format!("TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', {X})"));
+            Mapping { null_filter: false, key: None, ..map }
         }
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "geometry" | "point" | "linestring"
         | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geomcollection" | "geometrycollection" => {
-            (ColType::Binary, q.clone(), Filter::No)
+            Mapping::opaque(ColType::Binary, X)
         }
-        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" => (ColType::Text, text, expr),
+        // Collations ignore case and accents, so only the bytes tell texts apart.
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" => {
+            let key = Key { expr: format!("CAST({text} AS BINARY)"), back: text.clone() };
+            Mapping::new(ColType::Text, text, Filter::Expr(X.into()), Some(key))
+        }
         // time goes from -838h to 838h, so it is not a time of day.
-        _ => (ColType::Text, text, Filter::No),
+        _ => Mapping::opaque(ColType::Text, text),
     };
-    Column { name, ty, native, nullable, pk, select, filter, null_filter }
+    Column { name, native, nullable, pk, map }
 }
 
 const TABLES: &str = "
@@ -95,6 +96,10 @@ order by c.table_schema, c.table_name, c.ordinal_position";
 impl Source for Mysql {
     fn dialect(&self) -> Dialect {
         Q
+    }
+
+    fn product(&self) -> String {
+        "MySQL".into()
     }
 
     fn default_schema(&self) -> String {

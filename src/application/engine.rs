@@ -10,9 +10,8 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
-use crate::config::Config;
-use crate::sources;
-use crate::table::{Catalog, Member, Members, RemoteFunction};
+use super::catalog::{Catalog, Member, Members, RemoteFunction};
+use super::ports::{Connect, Settings, Source};
 
 /// The catalog where `source.table` is looked up.
 pub const HOME: &str = "trevo";
@@ -24,13 +23,13 @@ pub struct Engine {
 
 impl Engine {
     /// Connects to every source at the same time. One that fails doesn't stop the others.
-    pub async fn open(config: &Config) -> Result<Self, String> {
+    pub async fn open(config: &Settings, connector: &dyn Connect) -> Result<Self, String> {
         let loading = config.sources.iter().map(|(name, url)| async move {
-            let opened = sources::open(url);
+            let opened = connector.connect(url);
             let (source, tables) = match opened {
                 Err(e) => (None, Err(e)),
                 Ok(source) => {
-                    let source: Arc<dyn sources::Source> = Arc::from(source);
+                    let source: Arc<dyn Source> = source;
                     let tables = source.tables().await.map(|t| t.into_iter().map(Arc::new).collect());
                     (Some(source), tables)
                 }

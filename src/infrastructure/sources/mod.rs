@@ -1,5 +1,4 @@
-//! One module per kind of database. Each one lists tables, describes a query
-//! and streams its rows as Arrow batches. Everything is read-only.
+//! One adapter per kind of database, all behind the `Source` port.
 
 mod clickhouse;
 mod mysql;
@@ -7,91 +6,37 @@ mod postgres;
 mod sqlite;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
 use futures::{Stream, StreamExt};
-use tokio::sync::mpsc::Sender;
 
-use crate::types::{BatchBuilder, Cells, Column, Table};
+use crate::application::ports::{Batches, Connect, Source};
+use crate::domain::dialect::Dialect;
+use crate::domain::types::{arrow_schema, type_args, ColType, Column, Filter, Key, Mapping, Table, WIDE_DECIMAL, X};
+use crate::domain::values::{BatchBuilder, Cells};
 
 pub const BATCH_ROWS: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dialect {
-    Postgres,
-    Mysql,
-    Sqlite,
-    Clickhouse,
-}
+/// Opens a source by the scheme of its URL.
+pub struct Connector;
 
-impl Dialect {
-    pub fn name(self) -> &'static str {
-        match self {
-            Dialect::Postgres => "PostgreSQL",
-            Dialect::Mysql => "MySQL",
-            Dialect::Sqlite => "SQLite",
-            Dialect::Clickhouse => "ClickHouse",
-        }
+impl Connect for Connector {
+    fn connect(&self, url: &str) -> Result<Arc<dyn Source>, String> {
+        Ok(match url.split(':').next().unwrap_or_default() {
+            "postgres" | "postgresql" => Arc::new(postgres::Postgres::new(url)?),
+            "mysql" | "mariadb" => Arc::new(mysql::Mysql::new(url)?),
+            "sqlite" => Arc::new(sqlite::Sqlite::new(url)?),
+            "clickhouse" | "http" | "https" => Arc::new(clickhouse::Clickhouse::new(url)?),
+            // The URL may hold a password, so it never goes into a message.
+            _ => {
+                return Err(
+                    "unknown kind of database: the URL must start with postgres://, mysql://, sqlite:// or clickhouse://".into()
+                )
+            }
+        })
     }
-
-    pub fn quote(self, ident: &str) -> String {
-        match self {
-            Dialect::Postgres | Dialect::Sqlite => format!("\"{}\"", ident.replace('"', "\"\"")),
-            Dialect::Mysql => format!("`{}`", ident.replace('`', "``")),
-            Dialect::Clickhouse => format!("`{}`", ident.replace('\\', "\\\\").replace('`', "\\`")),
-        }
-    }
-
-    pub fn string(self, value: &str) -> String {
-        match self {
-            Dialect::Sqlite => format!("'{}'", value.replace('\'', "''")),
-            Dialect::Postgres if !value.contains('\\') => format!("'{}'", value.replace('\'', "''")),
-            Dialect::Postgres => format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''")),
-            Dialect::Mysql | Dialect::Clickhouse => format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'")),
-        }
-    }
-}
-
-pub type Batches = Sender<datafusion::error::Result<RecordBatch>>;
-
-#[async_trait]
-pub trait Source: Send + Sync + std::fmt::Debug {
-    fn dialect(&self) -> Dialect;
-
-    /// The schema (or database) that `source.table` refers to.
-    fn default_schema(&self) -> String;
-
-    async fn tables(&self) -> Result<Vec<Table>, String>;
-
-    /// The columns of a query written in the database's own SQL.
-    async fn describe(&self, sql: &str) -> Result<Vec<Column>, String>;
-
-    /// Runs `sql`, whose output must be the `select` of each column, in order.
-    async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String>;
-
-    /// A quick guess of the size of a table that `tables` could not tell.
-    async fn estimate_rows(&self, _table: &Table) -> Option<u64> {
-        None
-    }
-}
-
-pub fn open(url: &str) -> Result<Box<dyn Source>, String> {
-    let scheme = url.split(':').next().unwrap_or_default();
-    Ok(match scheme {
-        "postgres" | "postgresql" => Box::new(postgres::Postgres::new(url)?),
-        "mysql" | "mariadb" => Box::new(mysql::Mysql::new(url)?),
-        "sqlite" => Box::new(sqlite::Sqlite::new(url)?),
-        "clickhouse" | "http" | "https" => Box::new(clickhouse::Clickhouse::new(url)?),
-        // The URL may hold a password, so it never goes into a message.
-        _ => {
-            return Err(
-                "unknown kind of database: the URL must start with postgres://, mysql://, sqlite:// or clickhouse://".into()
-            )
-        }
-    })
 }
 
 /// A database error in the words of the database, without sqlx's wrapping.
@@ -125,13 +70,6 @@ async fn pump<R: Cells>(
         }
     }
     Ok(batch.rows == 0 || out.send(Ok(batch.finish()?)).await.is_ok())
-}
-
-/// `numeric(10,2)` -> `(10, 2)`.
-fn type_args(native: &str) -> Vec<i64> {
-    let Some((_, rest)) = native.split_once('(') else { return vec![] };
-    let args = rest.split(')').next().unwrap_or_default();
-    args.split(',').filter_map(|a| a.trim().parse().ok()).collect()
 }
 
 /// Requests to stop a query that are still on their way to a server.
@@ -172,7 +110,7 @@ pub async fn wait_for_stops() {
 /// Implements `Cells` for a sqlx row whose query already converts the values.
 macro_rules! cells {
     ($row:ty) => {
-        impl crate::types::Cells for $row {
+        impl crate::domain::values::Cells for $row {
             fn int(&self, i: usize) -> Result<Option<i64>, String> {
                 sqlx::Row::try_get_unchecked(self, i).map_err(|e| e.to_string())
             }

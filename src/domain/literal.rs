@@ -1,0 +1,135 @@
+//! Values written as SQL constants.
+
+use datafusion::common::ScalarValue;
+
+use super::calendar::{date_text, time_text, timestamp_text};
+use super::dialect::Dialect::{self, *};
+use super::types::ColType;
+use super::values::Value;
+
+/// A constant to compare with a column of type `ty`, or `None` if it has another
+/// type or an ambiguous representation.
+pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<String> {
+    match (value, ty) {
+        (ScalarValue::Dictionary(_, v), _) => comparable(v, ty, dialect),
+        (ScalarValue::Boolean(Some(v)), ColType::Bool) => match dialect {
+            Sqlite | SqlServer => Some((*v as i32).to_string()),
+            Oracle | Unknown | Documents => None,
+            _ => Some(v.to_string()),
+        },
+        (ScalarValue::Int16(Some(v)), ColType::Int16) => Some(v.to_string()),
+        (ScalarValue::Int32(Some(v)), ColType::Int32) => Some(v.to_string()),
+        (ScalarValue::Int64(Some(v)), ColType::Int64) => Some(v.to_string()),
+        // 0 and -0 are different for Arrow and equal for databases.
+        (ScalarValue::Float64(Some(v)), ColType::Float64) if v.is_finite() && *v != 0.0 => Some(match dialect {
+            Postgres => format!("'{v:e}'::float8"),
+            _ => format!("{v:e}"),
+        }),
+        (ScalarValue::Decimal128(Some(v), _, s), ColType::Decimal(_, cs)) if *s == cs => {
+            decimal(&unscaled(&v.to_string(), *s)?, *s, dialect)
+        }
+        (ScalarValue::Decimal256(Some(v), _, s), ColType::Decimal(_, cs)) if *s == cs => {
+            decimal(&unscaled(&v.to_string(), *s)?, *s, dialect)
+        }
+        (ScalarValue::Date32(Some(days)), ColType::Date) => date(*days as i64, dialect),
+        (ScalarValue::TimestampMicrosecond(Some(us), None), ColType::Timestamp)
+        | (ScalarValue::TimestampMicrosecond(Some(us), Some(_)), ColType::TimestampTz) => timestamp(*us, ty, dialect),
+        (ScalarValue::Utf8(Some(v)) | ScalarValue::Utf8View(Some(v)) | ScalarValue::LargeUtf8(Some(v)), ColType::Text) => {
+            // For Oracle '' is NULL, and some databases stop at a NUL.
+            (!v.contains('\0') && !(dialect == Oracle && v.is_empty())).then(|| dialect.string(v))
+        }
+        _ => None,
+    }
+}
+
+/// A constant to store, for any type. An error when the database has no way to write it.
+pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, String> {
+    let range = || "the date is outside the years 1000 to 9999".to_string();
+    Ok(match (value, ty) {
+        (Value::Null, _) => "NULL".into(),
+        (Value::Int(v), ColType::Bool) => match dialect {
+            Postgres | Clickhouse => (*v != 0).to_string(),
+            _ => v.to_string(),
+        },
+        (Value::Int(v), ColType::Date) => date(*v, dialect).ok_or_else(range)?,
+        (Value::Int(v), ColType::Time) => format!("'{}'", time_text(*v)),
+        (Value::Int(v), ColType::Timestamp | ColType::TimestampTz) => timestamp(*v, ty, dialect).ok_or_else(range)?,
+        (Value::Int(v), _) => v.to_string(),
+        (Value::Float(v), _) if v.is_finite() => match dialect {
+            Postgres => format!("'{v:e}'"),
+            _ => format!("{v:e}"),
+        },
+        (Value::Float(v), _) => match dialect {
+            Postgres => format!("'{v}'"),
+            Clickhouse if v.is_nan() => "nan".into(),
+            Clickhouse => if *v > 0.0 { "inf" } else { "-inf" }.into(),
+            _ => return Err(format!("{} can't store {v}", dialect_name(dialect))),
+        },
+        (Value::Text(v), ColType::Decimal(_, s)) => decimal(v, s, dialect).ok_or("invalid decimal")?,
+        (Value::Text(v), _) if v.contains('\0') && dialect == Postgres => {
+            return Err("PostgreSQL can't store a text with the character NUL".into())
+        }
+        (Value::Text(v), _) => dialect.string(v),
+        (Value::Bytes(v), _) => {
+            let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
+            match dialect {
+                Postgres => format!("'\\x{hex}'"),
+                Clickhouse => format!("unhex('{hex}')"),
+                _ => format!("x'{hex}'"),
+            }
+        }
+    })
+}
+
+fn dialect_name(d: Dialect) -> &'static str {
+    match d {
+        Mysql => "MySQL",
+        Sqlite => "SQLite",
+        _ => "this database",
+    }
+}
+
+fn date(days: i64, dialect: Dialect) -> Option<String> {
+    let text = date_text(days)?;
+    match dialect {
+        Clickhouse => Some(format!("toDate32('{text}')")),
+        SqlServer => Some(format!("CAST('{text}' AS date)")),
+        Sqlite => Some(format!("'{text}'")),
+        Unknown | Documents => None,
+        _ => Some(format!("DATE '{text}'")),
+    }
+}
+
+fn timestamp(micros: i64, ty: ColType, dialect: Dialect) -> Option<String> {
+    let text = timestamp_text(micros)?;
+    match dialect {
+        Postgres if ty == ColType::TimestampTz => Some(format!("TIMESTAMPTZ '{text}+00'")),
+        Clickhouse => Some(format!("toDateTime64('{text}', 6, 'UTC')")),
+        SqlServer if ty == ColType::Timestamp => Some(format!("CAST('{text}' AS datetime2(6))")),
+        Sqlite => Some(format!("'{text}'")),
+        Postgres | Mysql => Some(format!("TIMESTAMP '{text}'")),
+        Oracle | Ansi if ty == ColType::Timestamp => Some(format!("TIMESTAMP '{text}'")),
+        _ => None,
+    }
+}
+
+fn unscaled(digits: &str, scale: i8) -> Option<String> {
+    let scale = usize::try_from(scale).ok()?;
+    let (sign, digits) = digits.strip_prefix('-').map_or(("", digits), |d| ("-", d));
+    let digits = format!("{digits:0>width$}", width = scale + 1);
+    let (int, frac) = digits.split_at(digits.len() - scale);
+    Some(if scale == 0 { format!("{sign}{int}") } else { format!("{sign}{int}.{frac}") })
+}
+
+fn decimal(text: &str, scale: i8, dialect: Dialect) -> Option<String> {
+    (scale >= 0).then(|| match dialect {
+        // A plain constant would be a float.
+        Clickhouse => format!("toDecimal256('{text}', {scale})"),
+        _ => text.to_string(),
+    })
+}
+
+pub fn is_uuid(v: &str) -> bool {
+    v.len() == 36
+        && v.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}

@@ -9,8 +9,8 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::ScalarValue;
 use futures::StreamExt;
 use trevo::{
-    config::Config,
-    engine::{message, Engine},
+    application::engine::{message, Engine},
+    infrastructure::{config::Config, sources::Connector},
 };
 
 async fn engine(extra: &str) -> Option<Engine> {
@@ -20,7 +20,7 @@ async fn engine(extra: &str) -> Option<Engine> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = std::fs::read_to_string("dev/trevo.toml").unwrap() + extra;
-    let engine = Engine::open(&Config::from_toml(&config).unwrap()).await.unwrap();
+    let engine = Engine::open(&Config::from_toml(&config).unwrap(), &Connector).await.unwrap();
     for m in engine.members.values().filter(|m| m.name != "fora") {
         assert!(m.tables.is_ok(), "{}: {:?}", m.name, m.tables);
     }

@@ -16,9 +16,12 @@ use futures::{FutureExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 
-use crate::config::Config;
-use crate::engine::{message, Engine};
-use crate::types::{parse_decimal, ColType, WIDE_DECIMAL};
+use crate::application::engine::{message, Engine};
+use crate::application::ports::DEFAULT_MEMORY_MB;
+use crate::domain::types::{ColType, WIDE_DECIMAL};
+use crate::domain::values::parse_decimal;
+use crate::infrastructure::config::Config;
+use crate::infrastructure::sources::Connector;
 
 /// Rows per answer.
 const PAGE: usize = 2048;
@@ -139,14 +142,14 @@ impl Server {
                     Config::from_toml(&text)?
                 } else {
                     let memory_limit_mb = match r.u32()? {
-                        0 => crate::config::DEFAULT_MEMORY_MB,
+                        0 => DEFAULT_MEMORY_MB,
                         mb => mb as usize,
                     };
                     let count = r.u32()?;
                     let sources = (0..count).map(|_| Ok((r.str()?, r.str()?))).collect::<Result<_, String>>()?;
                     Config { sources, memory_limit_mb }.resolve(|name| std::env::var(name).ok())?
                 };
-                let engine = Engine::open(&config).await?;
+                let engine = Engine::open(&config, &Connector).await?;
                 let failures: Vec<_> =
                     engine.members.values().filter_map(|m| Some(format!("{}: {}", m.name, m.tables.as_ref().err()?))).collect();
                 if failures.len() == engine.members.len() {
@@ -247,7 +250,7 @@ fn metadata(engine: &Engine, out: &mut Vec<u8>) {
     put_u32(out, engine.members.len() as u32);
     for m in engine.members.values() {
         put_str(out, &m.name);
-        put_str(out, m.source.as_ref().map_or("", |s| s.dialect().name()));
+        put_str(out, &m.source.as_ref().map_or(String::new(), |s| s.product()));
         put_str(out, &m.default_schema());
         let tables = m.tables.as_deref().unwrap_or_default();
         put_u32(out, tables.len() as u32);
@@ -259,7 +262,7 @@ fn metadata(engine: &Engine, out: &mut Vec<u8>) {
             for c in &t.columns {
                 put_str(out, &c.name);
                 put_str(out, &c.native);
-                put_type(out, c.ty);
+                put_type(out, c.ty());
                 out.push(c.nullable as u8);
                 put_u32(out, c.pk.unwrap_or(0) as u32);
             }

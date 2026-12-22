@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-pub const DEFAULT_MEMORY_MB: usize = 1024;
+use crate::application::ports::{Settings, DEFAULT_MEMORY_MB};
 
+/// The file as it is written.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -22,13 +23,13 @@ fn default_memory() -> usize {
 }
 
 impl Config {
-    pub fn from_toml(text: &str) -> Result<Self, String> {
+    pub fn from_toml(text: &str) -> Result<Settings, String> {
         let config: Config = toml::from_str(text).map_err(|e| format!("invalid configuration: {}", e.message()))?;
         config.resolve(|name| std::env::var(name).ok())
     }
 
     /// Expands `${VARIABLE}` and checks the names.
-    pub fn resolve(mut self, env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+    pub fn resolve(mut self, env: impl Fn(&str) -> Option<String>) -> Result<Settings, String> {
         if self.sources.is_empty() {
             return Err("no source configured: add at least one name = \"url\" under [sources]".into());
         }
@@ -36,7 +37,7 @@ impl Config {
             check_name(name)?;
             *url = expand(url, &env).map_err(|e| format!("source {name}: {e}"))?;
         }
-        Ok(self)
+        Ok(Settings { sources: self.sources, memory_limit_mb: self.memory_limit_mb })
     }
 }
 
