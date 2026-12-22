@@ -373,7 +373,7 @@ fn aggregate(a: &AggregateExec, input: &Size, width: usize) -> Size {
             // NULL is a group too.
             let of = |c: &Values| c.distinct.map(|d| if c.filled.is_some_and(|f| f < 1.0) { d + 1.0 } else { d });
             let groups = columns.iter().try_fold(1.0, |all, c| Some(all * of(c)?));
-            let groups = groups.map_or(rows / 10.0, |g: f64| g).max(rows.min(1.0)).min(rows);
+            let groups = groups.unwrap_or(rows / 10.0).max(rows.min(1.0)).min(rows);
             let sets = group.groups().len().max(1) as f64;
             // Every partition finds most of the groups by itself.
             let found = if first_half { input.busy * seen(groups, rows, rows / input.busy) } else { groups };
