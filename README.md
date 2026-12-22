@@ -68,13 +68,22 @@ Trevo sends to each database what it can and does the rest itself:
 - **Whole queries.** When everything is in the same database, it does the joins, the aggregations, the ORDER BY and the
   LIMIT by itself, as long as that can't change the result.
 
-`explain analyze select …` shows what each database received. `run_at_source = false`, at the top of `trevo.toml`, takes
+`explain analyze select …` shows what each database received. `explain select …`, without running the query, also estimates how many rows
+come out of each step; the databases say what they expect, and the steps of Trevo are rough guesses. `run_at_source = false`, at the top of `trevo.toml`, takes
 the joins and aggregations off the databases.
 
 To write a query in the SQL of the database itself, use `remote()`. Its result can be joined like any table:
 
 ```sql
 select * from remote('sales', 'select status, count(*) as n from orders group by status')
+```
+
+For a single expression, use `np('table', 'expression')`, where the table is the name it has in the `from`. A third argument converts the type:
+
+```sql
+select o.id, np('o', 'details->>''color''') as color, np('o', 'age(created_at)', 'text')
+from sales.orders o join crm.customers c on c.id = o.customer_id
+where np('o', 'details ? ''color''')
 ```
 
 With `cache_seconds = 60` at the top of the file, repeating a query within a minute gives the same result without asking the databases again.
@@ -120,8 +129,10 @@ logs    = "splunk://ana:${LOGS_PASSWORD}@splunk.example.com:8089/?earliest=-7d"
 tickets = "servicenow://ana:${TICKETS_PASSWORD}@acme.service-now.com/?tables=incident,problem"
 ```
 
-- **JDBC**: the driver runs in a Java process of its own. The tests cover Oracle, SQL Server, H2, HSQLDB and Derby. Other
+- **JDBC**: the driver runs in a Java process of its own. The tests cover Oracle, SQL Server, Db2, Cassandra, H2, HSQLDB and Derby. Other
   databases receive only the simplest SQL, and Trevo does the rest.
+- **Cassandra**: use the [JDBC wrapper](https://github.com/ing-bank/cassandra-jdbc-wrapper/releases) whose name ends in `-bundle.jar`.
+  Cassandra receives only equalities, and Trevo does the rest, so other conditions read the whole table. Change it with `execute on`.
 - **MongoDB**: the columns come from the first 200 documents. `address.city` becomes `address_city`, and an array of
   documents becomes a table: `orders_items`, with `parent_id` and `position`. A later document with another type in the
   field is an error, not a wrong value. `remote()` takes `{"aggregate": "orders", "pipeline": […]}`.
@@ -154,6 +165,23 @@ can write your own in SQL:
 margin = "($1 - $2) / $1"
 ```
 
+Or in Java, for one row (`RowFunction`) or for a group (`AggregateFunction`), compiled with the JAR of Trevo in the classpath:
+
+```java
+public class Median implements AggregateFunction {
+    private final List<BigDecimal> values = new ArrayList<>();
+    public void add(Object value) { if (value != null) values.add((BigDecimal) value); }
+    public Object result() { values.sort(null); return values.isEmpty() ? null : values.get(values.size() / 2); }
+}
+```
+
+```toml
+[functions]
+median = { class = "Median", jar = "/home/ana/functions.jar", returns = "decimal(12, 2)", aggregate = true }
+```
+
+`returns` is the type of the result. The function must always give the same result for the same values.
+
 ## From Java
 
 ```java
@@ -167,6 +195,8 @@ try (var connection = source.getConnection()) {
 ```
 
 Without a file, the options are properties: `source.sales` = `postgres://…`, `source.sales.writable` = `true`, `cache_seconds` = `60`.
+
+A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read in the memory of your program.
 
 ## Good to know
 
@@ -209,7 +239,7 @@ jdbc/test.sh                         # builds the JAR and tests it through JDBC
 | `src/infrastructure/` | the configuration, the encrypted passwords and one connector per kind of source |
 | `src/interface/protocol.rs`, `jdbc/src/…/Wire.java` | the two sides of the conversation between the engine and the driver |
 | `jdbc/src/` | the JDBC driver, with no dependencies |
-| `jdbc/src/…/bridge/` | the Java process that runs the JDBC drivers of other databases |
+| `jdbc/src/…/bridge/` | the Java process that runs the JDBC drivers of other databases and your functions |
 
 `tests/jdbc.rs` needs the drivers that `dev/drivers.sh` downloads, and `tests/servers.rs` needs `dev/servers.yml`. The
 [CI](.github/workflows/ci.yml) shows the variables of each.

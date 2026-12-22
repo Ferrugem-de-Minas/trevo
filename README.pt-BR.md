@@ -68,7 +68,8 @@ O Trevo manda para cada banco o que dá e faz o resto:
 - **Consultas inteiras.** Quando está tudo no mesmo banco, ele faz sozinho os joins, as agregações, o ORDER BY e o LIMIT,
   desde que isso não possa mudar o resultado.
 
-`explain analyze select …` mostra o que cada banco recebeu. `run_at_source = false`, no começo do `trevo.toml`, tira os
+`explain analyze select …` mostra o que cada banco recebeu. O `explain select …`, sem rodar a consulta, também estima quantas
+linhas saem de cada etapa; os bancos dizem o que esperam, e as etapas do Trevo são palpites grosseiros. `run_at_source = false`, no começo do `trevo.toml`, tira os
 joins e as agregações dos bancos.
 
 Para escrever uma consulta no SQL do próprio banco, use `remote()`. O resultado entra em joins como qualquer tabela:
@@ -78,6 +79,14 @@ select * from remote('vendas', 'select status, count(*) as n from pedidos group 
 ```
 
 Com `cache_seconds = 60` no começo do arquivo, repetir uma consulta em até um minuto dá o mesmo resultado sem perguntar de novo aos bancos.
+
+Para uma expressão só, use `np('tabela', 'expressão')`, em que a tabela é o nome que ela tem no `from`. Um terceiro argumento converte o tipo:
+
+```sql
+select p.id, np('p', 'detalhes->>''cor''') as cor, np('p', 'age(criado_em)', 'text')
+from vendas.pedidos p join crm.clientes c on c.id = p.cliente_id
+where np('p', 'detalhes ? ''cor''')
+```
 
 ## Alterar dados
 
@@ -120,8 +129,10 @@ logs     = "splunk://ana:${SENHA_LOGS}@splunk.example.com:8089/?earliest=-7d"
 chamados = "servicenow://ana:${SENHA_CHAMADOS}@acme.service-now.com/?tables=incident,problem"
 ```
 
-- **JDBC**: o driver roda em um processo Java próprio. Os testes cobrem Oracle, SQL Server, H2, HSQLDB e Derby. Os outros
+- **JDBC**: o driver roda em um processo Java próprio. Os testes cobrem Oracle, SQL Server, Db2, Cassandra, H2, HSQLDB e Derby. Os outros
   bancos recebem só o SQL mais simples, e o Trevo faz o resto.
+- **Cassandra**: use o [driver JDBC](https://github.com/ing-bank/cassandra-jdbc-wrapper/releases) cujo nome termina em `-bundle.jar`.
+  O Cassandra só recebe igualdades e o Trevo faz o resto, então outras condições leem a tabela inteira. Para alterar, use `execute on`.
 - **MongoDB**: as colunas vêm dos primeiros 200 documentos. `endereco.cidade` vira `endereco_cidade`, e um array de
   documentos vira uma tabela: `pedidos_itens`, com `parent_id` e `position`. Se um documento seguinte tiver outro tipo no
   campo, é um erro, não um valor errado. O `remote()` recebe `{"aggregate": "pedidos", "pipeline": […]}`.
@@ -154,6 +165,23 @@ pode escrever as suas em SQL:
 margem = "($1 - $2) / $1"
 ```
 
+Ou em Java, para uma linha (`RowFunction`) ou para um grupo (`AggregateFunction`), compiladas com o JAR do Trevo no classpath:
+
+```java
+public class Median implements AggregateFunction {
+    private final List<BigDecimal> values = new ArrayList<>();
+    public void add(Object value) { if (value != null) values.add((BigDecimal) value); }
+    public Object result() { values.sort(null); return values.isEmpty() ? null : values.get(values.size() / 2); }
+}
+```
+
+```toml
+[functions]
+mediana = { class = "Median", jar = "/home/ana/funcoes.jar", returns = "decimal(12, 2)", aggregate = true }
+```
+
+`returns` é o tipo do resultado. A função precisa dar sempre o mesmo resultado para os mesmos valores.
+
 ## Em Java
 
 ```java
@@ -167,6 +195,8 @@ try (var connection = source.getConnection()) {
 ```
 
 Sem arquivo, as opções são propriedades: `source.vendas` = `postgres://…`, `source.vendas.writable` = `true`, `cache_seconds` = `60`.
+
+Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu programa as linhas que já leu.
 
 ## Bom saber
 
@@ -209,7 +239,7 @@ jdbc/test.sh                         # monta o JAR e testa por JDBC
 | `src/infrastructure/` | a configuração, as senhas criptografadas e um conector por tipo de fonte |
 | `src/interface/protocol.rs`, `jdbc/src/…/Wire.java` | os dois lados da conversa entre o motor e o driver |
 | `jdbc/src/` | o driver JDBC, sem dependências |
-| `jdbc/src/…/bridge/` | o processo Java que roda os drivers JDBC dos outros bancos |
+| `jdbc/src/…/bridge/` | o processo Java que roda os drivers JDBC dos outros bancos e as suas funções |
 
 O `tests/jdbc.rs` precisa dos drivers que o `dev/drivers.sh` baixa, e o `tests/servers.rs` precisa do `dev/servers.yml`. O
 [CI](.github/workflows/ci.yml) mostra as variáveis de cada um.
