@@ -1,6 +1,6 @@
 //! Remote tables as DataFusion sees them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -12,7 +12,7 @@ use datafusion::catalog::{
 };
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{exec_datafusion_err, plan_datafusion_err, plan_err, ScalarValue, Statistics};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -151,8 +151,7 @@ impl SchemaProvider for RemoteSchema {
         let Some(table) = tables.iter().find(|t| t.schema == self.schema && t.name == name) else { return Ok(None) };
         let source = self.member.source.clone().expect("a source with tables is connected");
         let q = source.dialect();
-        let plain = || format!("{}.{}", q.quote(&table.schema), q.quote(&table.name));
-        let from = table.relation.clone().unwrap_or_else(plain);
+        let from = table.from(q);
         Ok(Some(Arc::new(RemoteTable {
             schema: arrow_schema(&table.columns),
             columns: table.columns.clone().into(),
@@ -259,6 +258,35 @@ impl RemoteExec {
     fn request(&self) -> String {
         self.source.request(&Scan { from: &self.from, columns: &self.columns, filters: &self.filters, limit: self.limit })
     }
+}
+
+/// Source and request -> the rows that the database expects to give.
+pub type Readings = HashMap<(String, String), Option<u64>>;
+
+/// Asks the databases. The ones that don't say get a guess from the size of the table.
+pub async fn readings(plan: &Arc<dyn ExecutionPlan>) -> Result<Readings> {
+    let mut found = vec![];
+    plan.apply(|node| {
+        found.extend(node.downcast_ref::<RemoteExec>().cloned());
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let asking = found.iter().map(|r| async move {
+        let request = r.request();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), r.source.estimate(&request)).await;
+        let guess = || {
+            let rows = r.filters.iter().fold(r.rows?, |rows, _| rows.div_ceil(5));
+            Some(r.limit.map_or(rows, |n| rows.min(n as u64)))
+        };
+        ((r.origin.clone(), request), answer.ok().flatten().or_else(guess))
+    });
+    Ok(futures::future::join_all(asking).await.into_iter().collect())
+}
+
+/// If the step reads a source: its name, how many rows, and whether they come filtered.
+pub fn reading(plan: &dyn ExecutionPlan, readings: &Readings) -> Option<(String, Option<u64>, bool)> {
+    let r = plan.downcast_ref::<RemoteExec>()?;
+    let rows = readings.get(&(r.origin.clone(), r.request())).copied().flatten();
+    Some((r.origin.clone(), rows, !r.filters.is_empty()))
 }
 
 impl DisplayAs for RemoteExec {

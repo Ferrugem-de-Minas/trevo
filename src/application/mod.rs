@@ -3,9 +3,12 @@
 mod cache;
 pub mod catalog;
 pub mod engine;
+pub mod estimates;
+pub mod external;
 mod federation;
 mod filters;
 mod functions;
+pub mod native;
 pub mod ports;
 pub mod scan;
 mod writes;

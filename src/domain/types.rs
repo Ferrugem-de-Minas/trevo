@@ -71,6 +71,32 @@ impl ColType {
 }
 
 impl ColType {
+    /// The type that somebody writes in the configuration: `decimal(10, 2)`.
+    pub fn parse(text: &str) -> Option<ColType> {
+        let text = text.trim().to_lowercase();
+        Some(match text.split('(').next()?.trim() {
+            "boolean" | "bool" => ColType::Bool,
+            "smallint" => ColType::Int16,
+            "int" | "integer" => ColType::Int32,
+            "bigint" => ColType::Int64,
+            "real" | "float" => ColType::Float32,
+            "double" | "double precision" => ColType::Float64,
+            "decimal" | "numeric" => match type_args(&text)[..] {
+                [] => WIDE_DECIMAL,
+                [p @ 1..=76] => ColType::Decimal(p as u8, 0),
+                [p @ 1..=76, s] if (0..=p).contains(&s) => ColType::Decimal(p as u8, s as i8),
+                _ => return None,
+            },
+            "date" => ColType::Date,
+            "time" => ColType::Time,
+            "timestamp" => ColType::Timestamp,
+            "timestamptz" => ColType::TimestampTz,
+            "text" | "varchar" => ColType::Text,
+            "binary" | "bytea" => ColType::Binary,
+            _ => return None,
+        })
+    }
+
     /// The number that stands for the type in the conversations with Java.
     pub fn code(self) -> u8 {
         match self {
@@ -195,6 +221,13 @@ pub struct Table {
     pub is_view: bool,
     pub rows: Option<u64>,
     pub columns: Vec<Column>,
+}
+
+impl Table {
+    /// What goes after FROM.
+    pub fn from(&self, q: Dialect) -> String {
+        self.relation.clone().unwrap_or_else(|| format!("{}.{}", q.quote(&self.schema), q.quote(&self.name)))
+    }
 }
 
 pub fn arrow_schema(columns: &[Column]) -> SchemaRef {

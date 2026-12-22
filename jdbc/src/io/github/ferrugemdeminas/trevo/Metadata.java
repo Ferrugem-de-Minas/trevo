@@ -200,8 +200,8 @@ final class Metadata {
     public boolean supportsUnion() { return true; }
     public boolean supportsUnionAll() { return true; }
     public boolean supportsMultipleOpenResults() { return false; }
-    public boolean supportsResultSetType(int type) { return type == ResultSet.TYPE_FORWARD_ONLY; }
-    public boolean supportsResultSetConcurrency(int type, int c) { return type == ResultSet.TYPE_FORWARD_ONLY && c == ResultSet.CONCUR_READ_ONLY; }
+    public boolean supportsResultSetType(int type) { return type != ResultSet.TYPE_SCROLL_SENSITIVE; }
+    public boolean supportsResultSetConcurrency(int type, int c) { return supportsResultSetType(type) && c == ResultSet.CONCUR_READ_ONLY; }
     public int getResultSetHoldability() { return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
     public int getSQLStateType() { return DatabaseMetaData.sqlStateSQL; }
 }

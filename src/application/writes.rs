@@ -87,6 +87,11 @@ pub async fn write(ctx: &SessionContext, dml: &DmlStatement, named: Option<Vec<S
             table.origin
         ));
     }
+    if table.source.dialect() == Dialect::Cassandra {
+        return fail(
+            "Cassandra has no transactions, so Trevo can't save a statement whole or not at all; send it with EXECUTE ON",
+        );
+    }
     match &dml.op {
         WriteOp::Insert(InsertOp::Append) => insert(ctx, table, &dml.input, named.unwrap_or_default()).await,
         WriteOp::Delete => delete(ctx, table, dml).await,

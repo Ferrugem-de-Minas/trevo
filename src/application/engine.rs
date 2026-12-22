@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
+use datafusion::arrow::compute::concat_batches;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::ScalarValue;
 use datafusion::error::DataFusionError;
@@ -13,13 +15,16 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use super::cache::{self, Cache, Kept};
 use super::catalog::{Catalogs, Member, Members, RemoteFunction, HOME};
+use super::estimates;
+use super::external::{self, External};
 use super::federation::RunAtSource;
 use super::functions::Functions;
-use super::ports::{Connect, Settings, Source, SourceSettings};
+use super::native::Native;
+use super::ports::{Connect, FunctionSettings, Settings, Source, SourceSettings};
 use super::writes;
 
 const ONLY_QUERIES: &str = "this statement changes data, and only queries are allowed here";
@@ -51,7 +56,23 @@ async fn read(name: &str, settings: &SourceSettings, source: Arc<dyn Source>) ->
 impl Engine {
     /// Connects to every source at the same time. One that fails doesn't stop the others.
     pub async fn open(config: &Settings, connector: Arc<dyn Connect>) -> Result<Self, String> {
-        let functions = Functions::new(&config.functions)?;
+        let (mut written, mut external) = (BTreeMap::new(), vec![]);
+        for (name, function) in &config.functions {
+            match function {
+                FunctionSettings::Sql(body) => {
+                    written.insert(name.clone(), body.clone());
+                }
+                FunctionSettings::Java(java) => {
+                    if java.aggregate {
+                        written.insert(name.clone(), format!("{}(array_agg($1))", external::groups(name)));
+                    }
+                    external.push(External::new(name, java.returns, java.aggregate, connector.function(java)));
+                }
+            }
+        }
+        let mut functions = Functions::new(&written)?;
+        // The one of the user wins over one of Trevo with the same name.
+        config.functions.keys().filter(|name| !written.contains_key(*name)).for_each(|name| functions.forget(name));
         let members = Arc::new(Members::default());
         let loading = config.sources.iter().map(|(name, settings)| load(name, settings, connector.as_ref()));
         for member in futures::future::join_all(loading).await {
@@ -81,6 +102,7 @@ impl Engine {
         let state = if config.run_at_source { state.with_optimizer_rule(Arc::new(RunAtSource)) } else { state };
         let ctx = SessionContext::new_with_state(state.build());
         ctx.register_udtf("remote", Arc::new(RemoteFunction(members.clone())));
+        external.into_iter().for_each(|f| ctx.register_udf(f.into()));
         // Hash joins need one side in memory. Sort-merge joins are slower, but go to the disk.
         let mut other = ctx.state();
         let options = other.config_mut().options_mut();
@@ -178,6 +200,12 @@ impl Engine {
             state.sql_to_statement(sql, &dialect).map_err(message)?
         };
         self.functions.apply(&mut statement)?;
+        let (catalog, schema) = {
+            let state = self.ctx.state();
+            let c = &state.config_options().catalog;
+            (c.default_catalog.clone(), c.default_schema.clone())
+        };
+        Native { members: &self.members, catalog, schema, made: 0 }.apply(&mut statement)?;
         self.run_statement(sql, statement, params, max_rows, changes).await.map_err(message)
     }
 
@@ -217,6 +245,9 @@ impl Engine {
             plan = LogicalPlanBuilder::from(plan).limit(0, Some(max))?.build()?;
         }
         // What depends on the moment is never the same result.
+        if let LogicalPlan::Explain(e) = &plan {
+            return self.explain(plan.clone(), e.plan.clone()).await.map(Outcome::Rows);
+        }
         let steady = !explain && !plan_is_volatile(&plan)?;
         let Some((cache, key)) = self.cache.as_ref().zip(key).filter(|_| steady) else {
             return self.start(plan).await.map(Outcome::Rows);
@@ -244,6 +275,26 @@ impl Engine {
         cache.put(key, generation, Kept { schema: schema.clone(), batches: batches.clone() });
         let all = futures::stream::iter(batches.into_iter().map(Ok));
         Ok(Outcome::Rows(Box::pin(RecordBatchStreamAdapter::new(schema, all))))
+    }
+
+    /// What DataFusion says, plus the sizes that the databases expect.
+    async fn explain(&self, plan: LogicalPlan, query: Arc<LogicalPlan>) -> Result<SendableRecordBatchStream, DataFusionError> {
+        let rows = self.start(plan).await?;
+        let schema = rows.schema();
+        let sizes = async {
+            let state = self.ctx.state();
+            if matches!(*query, LogicalPlan::Dml(_)) || schema.fields().len() != 2 {
+                return None;
+            }
+            // Without them the explanation is still worth something.
+            let text = estimates::describe(&state.create_physical_plan(&query).await.ok()?).await.ok()?;
+            let column = |text: &str| Arc::new(StringArray::from(vec![text])) as ArrayRef;
+            RecordBatch::try_new(schema.clone(), vec![column("estimate"), column(&text)]).ok()
+        };
+        let mut all: Vec<RecordBatch> = rows.try_collect().await?;
+        all.extend(sizes.await);
+        let all = concat_batches(&schema, &all)?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(all)]))))
     }
 
     /// Starts a query. If the memory runs out before the first row, starts again

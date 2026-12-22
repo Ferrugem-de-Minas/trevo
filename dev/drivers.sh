@@ -11,5 +11,9 @@ get org/apache/derby/derby/10.16.1.1/derby-10.16.1.1.jar
 get org/apache/derby/derbyshared/10.16.1.1/derbyshared-10.16.1.1.jar
 if [ "${2:-}" = all ]; then
   get com/oracle/database/jdbc/ojdbc11/23.5.0.24.07/ojdbc11-23.5.0.24.07.jar
+  get com/ibm/db2/jcc/11.5.9.0/jcc-11.5.9.0.jar
   get com/microsoft/sqlserver/mssql-jdbc/12.8.1.jre11/mssql-jdbc-12.8.1.jre11.jar
+  # This one has its dependencies inside, and is not in Maven Central.
+  bundle=cassandra-jdbc-wrapper-4.16.9-bundle.jar
+  [ -f $bundle ] || curl -fsSLO --retry 6 --retry-delay 20 "https://github.com/ing-bank/cassandra-jdbc-wrapper/releases/download/v4.16.9/$bundle"
 fi

@@ -22,11 +22,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * stdout, in the format described in src/infrastructure/sources/jdbc.rs, and ends with its input.
  */
 public final class Bridge {
-    private static final int OPEN = 1, TABLES = 2, DESCRIBE = 3, QUERY = 4, FETCH = 5, CLOSE = 6, BEGIN = 7, EXECUTE = 8, COMMIT = 9, DISCARD = 10;
+    private static final int OPEN = 1, TABLES = 2, DESCRIBE = 3, QUERY = 4, FETCH = 5, CLOSE = 6, BEGIN = 7, EXECUTE = 8, COMMIT = 9, DISCARD = 10,
+            CALL = 11;
 
     private final Map<Integer, Database> databases = new ConcurrentHashMap<>();
     private final Map<Integer, Rows> rows = new ConcurrentHashMap<>();
     private final Map<Integer, Transaction> transactions = new ConcurrentHashMap<>();
+    private final Functions functions = new Functions();
     private final AtomicInteger ids = new AtomicInteger();
 
     private Bridge() {}
@@ -63,7 +65,7 @@ public final class Bridge {
             answer.writeByte(0);
             try {
                 handle(in.readUnsignedByte(), in, answer);
-            } catch (Exception | LinkageError e) {
+            } catch (Exception | LinkageError | OutOfMemoryError e) {
                 bytes.reset();
                 answer.writeInt(id);
                 answer.writeByte(1);
@@ -132,6 +134,9 @@ public final class Bridge {
             case DISCARD:
                 databases.remove(in.readInt()).close();
                 break;
+            case CALL:
+                functions.call(in, out);
+                break;
             default:
                 throw new IOException("unknown operation " + operation);
         }
@@ -141,6 +146,7 @@ public final class Bridge {
         String text = e.getMessage();
         if (text == null || text.isBlank()) text = e.toString();
         if (e instanceof LinkageError || e instanceof ClassNotFoundException) text = "the JDBC driver is incomplete: " + e;
+        if (e instanceof OutOfMemoryError) text = "the Java process ran out of memory";
         return text.strip();
     }
 

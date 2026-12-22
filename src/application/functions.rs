@@ -80,6 +80,11 @@ impl Functions {
         Ok(functions)
     }
 
+    /// Leaves the name for somebody else.
+    pub fn forget(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+
     /// Replaces the calls in a statement.
     pub fn apply(&self, statement: &mut Statement) -> Result<(), String> {
         match statement {

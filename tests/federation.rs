@@ -290,3 +290,57 @@ async fn sources_come_and_go() {
     assert_eq!(rows(&e, "select count(*) from outra.metas").await, rows(&e, "select count(*) from metas.metas").await);
     assert!(e.put_source("ruim", settings("sqlite:nao/existe")).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_expressions() {
+    let Some(e) = engine("").await else { return };
+    let all = |sql: &'static str| rows(&e, sql);
+    // By the alias, by the table and by the source.
+    for (name, from) in [("p", "vendas.pedidos p"), ("pedidos", "vendas.public.pedidos"), ("vendas", "vendas.pedidos p")] {
+        let sql = format!(
+            "select np('{name}', 'id::text || ''x''') as t from {from} where np('{name}', 'id % 7') = 3 and id < 20 order by id"
+        );
+        assert_eq!(rows(&e, &sql).await, ["3x", "10x", "17x"], "{name}");
+    }
+    // Two databases, a join, a group, an outer query and a type.
+    let sql = "select np('c', 'char_length(nome)', 'bigint') n, count(np('p', 'nullif(id % 2, 0)')) from crm.clientes c
+               join vendas.pedidos p on p.cliente_id = c.id where p.id < 9 group by np('c', 'char_length(nome)', 'bigint') order by 1";
+    assert!(!all(sql).await.is_empty());
+    let sql = "select c.id from crm.clientes c where exists (select 1 from vendas.pedidos p where p.cliente_id = np('c', 'id + 0')) and c.id = 1";
+    assert_eq!(all(sql).await, ["1"]);
+    // The other columns don't notice.
+    let (with, without) =
+        ("select * from metas.metas m where np('m', '1') = 1 order by 1, 2", "select * from metas.metas m order by 1, 2");
+    assert_eq!(all(with).await, all(without).await);
+    let plan = all("explain select np('p', 'id % 7') from vendas.pedidos p where np('p', 'id % 7') = 3").await.join("\n");
+    assert!(plan.matches("AS trevo_np_").count() == 1 && !plan.contains("trevo_np_2"), "one column for both: {plan}");
+    for (sql, part) in [
+        ("select np('x', '1') from vendas.pedidos", "no table x"),
+        ("select np('vendas', '1') from vendas.pedidos a, vendas.pedidos b", "several"),
+        ("select np('p', nome) from vendas.pedidos p", "constant texts"),
+        ("select np('p', 'nada') from vendas.pedidos p", "source vendas: "),
+        ("select np('p', '1) from pedidos; drop table pedidos; --') from vendas.pedidos p", "source vendas: "),
+    ] {
+        let failure = error(&e, sql).await;
+        assert!(failure.contains(part), "{sql}: {failure}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_estimates_each_step() {
+    let Some(e) = engine("").await else { return };
+    let sql = "explain select c.nome, count(*) from crm.clientes c join vendas.pedidos p on p.cliente_id = c.id where p.id < 1000 group by 1";
+    let batches = common::run(&e, sql, vec![]).await.unwrap();
+    let all = common::text(&batches);
+    let estimate = all.last().unwrap();
+    assert!(estimate.starts_with("estimate|rows: "), "{estimate}");
+    let rows_of = |step: &str| {
+        let line = estimate.lines().find(|l| l.contains(step)).unwrap_or_else(|| panic!("no {step} in {estimate}"));
+        line.split("rows=").nth(1).unwrap().split(", ").next().unwrap().replace(',', "").parse::<u64>().unwrap()
+    };
+    assert_eq!(rows_of("reading crm"), 4);
+    // PostgreSQL knows that the condition keeps about 1000 rows.
+    let read = rows_of("reading vendas");
+    assert!((500..2000).contains(&read), "{estimate}");
+    assert_eq!(rows_of("HashJoin"), read, "{estimate}");
+}

@@ -32,6 +32,8 @@ final class Query {
     private static final AtomicInteger CURSORS = new AtomicInteger();
 
     private final Session session;
+    /** Whether the results may go back, which keeps every row that was read in memory. */
+    private final boolean scroll;
     private final String prepared;
     private final int parameters;
     private final TreeMap<Integer, Object> values = new TreeMap<>();
@@ -47,8 +49,9 @@ final class Query {
     private int timeout;
     private long deadline;
 
-    Query(Session session, String sql) {
+    Query(Session session, String sql, boolean scroll) {
         this.session = session;
+        this.scroll = scroll;
         if (sql == null) {
             prepared = null;
             parameters = 0;
@@ -133,7 +136,7 @@ final class Query {
             }
             Column[] columns = new Column[in.readInt()];
             for (int i = 0; i < columns.length; i++) columns[i] = Column.read(in);
-            results = new Results(this, columns, () -> fetch(id, columns));
+            results = new Results(this, columns, () -> fetch(id, columns), scroll);
         } catch (IOException e) {
             throw Wire.broken(e);
         } catch (SQLException e) {
@@ -481,7 +484,7 @@ final class Query {
     }
 
     public int getResultSetType() {
-        return ResultSet.TYPE_FORWARD_ONLY;
+        return scroll ? ResultSet.TYPE_SCROLL_INSENSITIVE : ResultSet.TYPE_FORWARD_ONLY;
     }
 
     public int getResultSetConcurrency() {

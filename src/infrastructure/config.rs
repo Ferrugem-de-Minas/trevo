@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use super::secrets;
-use crate::application::ports::{JdbcSettings, Settings, SourceSettings, DEFAULT_MEMORY_MB};
+use crate::application::ports::{FunctionSettings, JavaFunction, JdbcSettings, Settings, SourceSettings, DEFAULT_MEMORY_MB};
+use crate::domain::types::ColType;
 
 /// The file as it is written.
 #[derive(Debug, Clone, Deserialize)]
@@ -26,7 +27,44 @@ pub struct Config {
     pub cache_seconds: u64,
     /// `margin = "($1 - $2) / $1"`
     #[serde(default)]
-    pub functions: BTreeMap<String, String>,
+    pub functions: BTreeMap<String, Function>,
+}
+
+/// Its definition in SQL, or where its class is.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, expecting = "a function must be a text in SQL or a table with class, jar, returns and aggregate")]
+pub enum Function {
+    Sql(String),
+    Java(Java),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Java {
+    pub class: String,
+    pub jar: Jars,
+    pub returns: String,
+    pub aggregate: bool,
+}
+
+impl Function {
+    fn settings(self) -> Result<FunctionSettings, String> {
+        let java = match self {
+            Function::Sql(body) => return Ok(FunctionSettings::Sql(body)),
+            Function::Java(java) => java,
+        };
+        if java.class.is_empty() {
+            return Err("it has no class".into());
+        }
+        Ok(FunctionSettings::Java(JavaFunction {
+            jars: java.jar.paths(),
+            returns: ColType::parse(&java.returns).ok_or_else(|| {
+                format!("returns must be a type such as text, bigint or decimal(10, 2), not {:?}", java.returns)
+            })?,
+            class: java.class,
+            aggregate: java.aggregate,
+        }))
+    }
 }
 
 impl Config {
@@ -36,6 +74,7 @@ impl Config {
     pub fn from_pairs(pairs: &[(String, String)]) -> Result<Settings, String> {
         let mut config = Config::of(BTreeMap::new());
         let mut sources: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut java: BTreeMap<String, Java> = BTreeMap::new();
         for (key, value) in pairs {
             let bad = || format!("the property {key} can't be {value:?}");
             match key.split_once('.') {
@@ -43,9 +82,21 @@ impl Config {
                     let (name, option) = rest.split_once('.').unwrap_or((rest, "url"));
                     sources.entry(name.into()).or_default().push((option.into(), value.clone()));
                 }
-                Some(("function", name)) => {
-                    config.functions.insert(name.into(), value.clone());
-                }
+                Some(("function", rest)) => match rest.split_once('.') {
+                    None => {
+                        config.functions.insert(rest.into(), Function::Sql(value.clone()));
+                    }
+                    Some((name, option)) => {
+                        let java = java.entry(name.to_string()).or_default();
+                        match option {
+                            "class" => java.class = value.clone(),
+                            "jar" => java.jar = Jars::Many(list(value)),
+                            "returns" => java.returns = value.clone(),
+                            "aggregate" => java.aggregate = value.trim().parse().map_err(|_| bad())?,
+                            _ => return Err(format!("unknown property {key}")),
+                        }
+                    }
+                },
                 _ => match key.as_str() {
                     "memory_limit_mb" => config.memory_limit_mb = value.trim().parse().map_err(|_| bad())?,
                     "cache_seconds" => config.cache_seconds = value.trim().parse().map_err(|_| bad())?,
@@ -54,6 +105,7 @@ impl Config {
                 },
             }
         }
+        config.functions.extend(java.into_iter().map(|(name, java)| (name, Function::Java(java))));
         for (name, options) in sources {
             let source = Source::from_pairs(&options).map_err(|e| format!("source {name}: {e}"))?;
             config.sources.insert(name, Entry::Full(source));
@@ -97,6 +149,16 @@ pub enum Jars {
     Many(Vec<String>),
 }
 
+impl Jars {
+    fn paths(self) -> Vec<String> {
+        let paths = match self {
+            Jars::One(path) => vec![path],
+            Jars::Many(paths) => paths,
+        };
+        paths.iter().map(|p| home(p)).collect()
+    }
+}
+
 impl Default for Jars {
     fn default() -> Self {
         Jars::Many(vec![])
@@ -131,12 +193,17 @@ impl Config {
             };
             sources.insert(name.clone(), source.settings(&env).map_err(|e| format!("source {name}: {e}"))?);
         }
+        let functions = self.functions.into_iter().map(|(name, f)| match f.settings() {
+            Ok(settings) => Ok((name.to_lowercase(), settings)),
+            Err(e) => Err(format!("function {name}: {e}")),
+        });
+        let functions = functions.collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(Settings {
             sources,
             memory_limit_mb: self.memory_limit_mb,
             run_at_source: self.run_at_source,
             cache: std::time::Duration::from_secs(self.cache_seconds),
-            functions: self.functions,
+            functions,
         })
     }
 }
@@ -145,7 +212,6 @@ impl Source {
     /// Lists are separated by commas.
     fn from_pairs(pairs: &[(String, String)]) -> Result<Self, String> {
         let mut source = Source::default();
-        let list = |v: &str| v.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>();
         for (key, value) in pairs {
             let text = value.clone();
             match key.as_str() {
@@ -173,10 +239,7 @@ impl Source {
 
     fn settings(self, env: &impl Fn(&str) -> Option<String>) -> Result<SourceSettings, String> {
         let jdbc = self.url.starts_with("jdbc:");
-        let driver = match self.driver {
-            Jars::One(path) => vec![path],
-            Jars::Many(paths) => paths,
-        };
+        let driver = self.driver.paths();
         let plain = driver.is_empty() && self.class.is_empty() && self.properties.is_empty();
         if !jdbc && !plain {
             return Err("driver, class and properties are only for URLs that start with jdbc:".into());
@@ -211,9 +274,14 @@ impl Source {
             writable: self.writable,
             include: self.include,
             exclude: self.exclude,
-            jdbc: JdbcSettings { driver: driver.iter().map(|d| home(d)).collect(), class: self.class, properties },
+            jdbc: JdbcSettings { driver, class: self.class, properties },
         })
     }
+}
+
+/// `a, b` -> [a, b]
+fn list(text: &str) -> Vec<String> {
+    text.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
 }
 
 /// `~/x` -> `/home/somebody/x`
@@ -309,7 +377,13 @@ mod tests {
         .unwrap();
         let a = &c.sources["a"];
         assert!(a.writable && a.jdbc.driver == ["x.jar", "y.jar"] && a.jdbc.properties["a.b"] == "c");
-        assert!(c.cache.as_secs() == 5 && c.functions["dobro"] == "$1 * 2");
+        assert!(c.cache.as_secs() == 5 && c.functions["dobro"] == FunctionSettings::Sql("$1 * 2".into()));
+        let soundex = |returns| {
+            [("source.a", "x"), ("function.som.class", "a.B"), ("function.som.jar", "x.jar"), ("function.som.returns", returns)]
+        };
+        let FunctionSettings::Java(java) = &pairs(&soundex("decimal(10,2)")).unwrap().functions["som"] else { panic!() };
+        assert!(java.jars == ["x.jar"] && java.returns == ColType::Decimal(10, 2) && !java.aggregate);
+        assert!(pairs(&soundex("numero")).is_err());
         for wrong in [("source.a.writeable", "true"), ("source.b.writable", "true"), ("cache", "5"), ("cache_seconds", "x")] {
             assert!(pairs(&[("source.a", "x"), wrong]).is_err(), "{wrong:?}");
         }

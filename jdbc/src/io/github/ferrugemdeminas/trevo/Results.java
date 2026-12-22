@@ -44,6 +44,10 @@ final class Results {
     final Column[] columns;
     private final Query query;
     private final Pages pages;
+    /** Then `page` has every row read so far, and never loses any. */
+    private final boolean scroll;
+    /** No more pages. Only used with `scroll`. */
+    private boolean complete;
     private List<Object[]> page = List.of();
     private int position = -1;
     private int row;
@@ -51,10 +55,12 @@ final class Results {
     private boolean wasNull;
     volatile boolean closed;
 
-    Results(Query query, Column[] columns, Pages pages) {
+    Results(Query query, Column[] columns, Pages pages, boolean scroll) {
         this.query = query;
         this.columns = columns;
         this.pages = pages;
+        this.scroll = scroll;
+        if (scroll) page = new java.util.ArrayList<>();
     }
 
     static ResultSet of(Column[] columns, List<Object[]> rows) {
@@ -63,7 +69,7 @@ final class Results {
             if (given[0]) return null;
             given[0] = true;
             return rows;
-        }).resultSet;
+        }, true).resultSet;
     }
 
     private void check() throws SQLException {
@@ -73,6 +79,7 @@ final class Results {
     public boolean next() throws SQLException {
         check();
         if (ended) return false;
+        if (scroll) return go(row + 1);
         position++;
         while (position >= page.size()) {
             position = 0;
@@ -85,6 +92,49 @@ final class Results {
         }
         row++;
         return true;
+    }
+
+    /** Reads until there are this many rows, or no more. */
+    private void load(int rows) throws SQLException {
+        check();
+        if (!scroll) throw new SQLException("This result only goes forward: create the statement with TYPE_SCROLL_INSENSITIVE");
+        while (!complete && page.size() < rows) {
+            List<Object[]> more = pages.next();
+            if (more == null) complete = true;
+            else page.addAll(more);
+        }
+    }
+
+    /** Goes to a row, where 0 is before the first. Beyond the last, `row` stays at the last. */
+    private boolean go(int target) throws SQLException {
+        load(target);
+        ended = target > page.size();
+        row = Math.max(0, Math.min(target, page.size()));
+        position = row - 1;
+        return row > 0 && !ended;
+    }
+
+    /** The row where a movement starts, with a place of its own after the last. */
+    private int here() {
+        return ended ? row + 1 : row;
+    }
+
+    private int size() throws SQLException {
+        load(Integer.MAX_VALUE);
+        return page.size();
+    }
+
+    public boolean previous() throws SQLException { return go(Math.max(0, here() - 1)); }
+    public boolean relative(int rows) throws SQLException { return go((int) Math.max(0, Math.min(Integer.MAX_VALUE, (long) here() + rows))); }
+    public boolean absolute(int target) throws SQLException { return go(target >= 0 ? target : Math.max(0, size() + 1 + target)); }
+    public boolean first() throws SQLException { return go(1); }
+    public boolean last() throws SQLException { return go(size()); }
+    public void beforeFirst() throws SQLException { go(0); }
+    public void afterLast() throws SQLException { go(size() + 1); }
+
+    public boolean isLast() throws SQLException {
+        load(row + 1);
+        return row > 0 && !ended && page.size() == row;
     }
 
     private Object raw(int index) throws SQLException {
@@ -326,11 +376,17 @@ final class Results {
         return Shim.lenient(ResultSetMetaData.class, new Description(columns));
     }
 
-    public boolean isBeforeFirst() { return row == 0 && !ended; }
+    public boolean isBeforeFirst() throws SQLException {
+        // Never true without rows, which only a result that keeps them can tell in advance.
+        if (scroll) load(1);
+        return row == 0 && !ended && !(scroll && page.isEmpty());
+    }
+
+
     public boolean isFirst() { return row == 1 && !ended; }
     public boolean isAfterLast() { return ended && row > 0; }
     public int getRow() { return ended ? 0 : row; }
-    public int getType() { return ResultSet.TYPE_FORWARD_ONLY; }
+    public int getType() { return scroll ? ResultSet.TYPE_SCROLL_INSENSITIVE : ResultSet.TYPE_FORWARD_ONLY; }
     public int getConcurrency() { return ResultSet.CONCUR_READ_ONLY; }
     public int getHoldability() { return ResultSet.HOLD_CURSORS_OVER_COMMIT; }
     public int getFetchDirection() { return ResultSet.FETCH_FORWARD; }

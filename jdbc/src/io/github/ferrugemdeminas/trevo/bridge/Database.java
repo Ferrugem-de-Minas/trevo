@@ -28,13 +28,15 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** A database reached through its own JDBC driver, with a few idle connections kept for the next query. */
 final class Database {
-    private static final int IDLE = 4;
+    private static final int IDLE = 8;
     private static final Map<String, ClassLoader> LOADERS = new ConcurrentHashMap<>();
 
     private final Driver driver;
     private final String url;
     private final Properties properties = new Properties();
     private final Deque<Connection> idle = new ArrayDeque<>();
+    /** Without them, some drivers refuse even a rollback of nothing. */
+    private volatile boolean transactions = true;
 
     Database(DataInputStream in) throws IOException, SQLException {
         url = Bridge.text(in);
@@ -95,7 +97,7 @@ final class Database {
                 // Only a hint, that some drivers refuse.
                 if (write) throw e;
             }
-            connection.setAutoCommit(false);
+            if (transactions) connection.setAutoCommit(false);
             return connection;
         } catch (SQLException e) {
             quietly(connection);
@@ -105,8 +107,10 @@ final class Database {
 
     void giveBack(Connection connection) {
         try {
-            connection.rollback();
-            connection.setAutoCommit(true);
+            if (transactions) {
+                connection.rollback();
+                connection.setAutoCommit(true);
+            }
             synchronized (idle) {
                 if (idle.size() < IDLE) {
                     idle.addLast(connection);
@@ -143,8 +147,9 @@ final class Database {
             Bridge.put(out, quote == null ? "" : quote.strip());
             out.writeBoolean(meta.storesUpperCaseIdentifiers());
             Bridge.put(out, home(connection));
+            transactions = meta.supportsTransactions();
         } finally {
-            connection.setAutoCommit(false);
+            if (transactions) connection.setAutoCommit(false);
             giveBack(connection);
         }
     }
@@ -259,7 +264,7 @@ final class Database {
             ResultSetMetaData meta = null;
             try {
                 meta = statement.getMetaData();
-            } catch (SQLException e) {
+            } catch (SQLException | RuntimeException e) {
                 // Some only know after running.
             }
             if (meta != null) {

@@ -1,4 +1,4 @@
-//! Oracle and SQL Server, of dev/servers.yml. Only with TREVO_TEST_SERVERS, besides
+//! Oracle, SQL Server, Db2 and Cassandra, of dev/servers.yml. Only with TREVO_TEST_SERVERS, besides
 //! what tests/jdbc.rs needs: `dev/drivers.sh DIR all` downloads the drivers.
 
 mod common;
@@ -35,6 +35,34 @@ const SQL_SERVER: [&str; 6] = [
     "create table \"Nota Fiscal\" (\"Número\" int, id int)",
 ];
 
+const DB2: [&str; 6] = [
+    "create table tipos (id int not null primary key, i2 smallint, i8 bigint, f4 real, f8 double, n decimal(10, 2), b boolean, d date, t time,
+     ts timestamp(6), tz timestamp(6), vc varchar(30), ch char(5), txt clob, bin varbinary(9))",
+    "insert into tipos values (1, 7, 9007199254740993, 0.1, 0.1, 12.34, true, '2026-02-28', '13:14:15', '2026-02-28 13:14:15.123456',
+     '2026-02-28 13:14:15.123456', 'Ação d''água \\ 100%', 'ab', 'texto', varbinary(x'00ff'))",
+    "insert into tipos values (2, -7, -1, -1.5, -1.5, -0.05, false, '1900-01-01', '00:00:00', '1969-12-31 23:59:59.999999',
+     '1969-12-31 23:59:59.999999', 'ABC', 'AB', '', varbinary(x'01'))",
+    "insert into tipos (id) values (3)",
+    "insert into tipos (id, vc, ch) values (4, 'abc', 'ab')",
+    "create table \"Nota Fiscal\" (\"Número\" int, \"id\" int, ID int)",
+];
+
+const CASSANDRA: [&str; 9] = [
+    "create keyspace if not exists trevo with replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+    "drop table if exists trevo.tipos",
+    "create table trevo.tipos (id int primary key, i2 smallint, i8 bigint, f4 float, f8 double, n decimal, v varint, b boolean, d date,
+     t time, ts timestamp, vc text, bin blob, u uuid, l list<int>)",
+    "create table if not exists trevo.notas (\"Número\" int primary key, id int)",
+    "insert into trevo.notas (\"Número\", id) values (5, 6)",
+    "insert into trevo.tipos (id, i2, i8, f4, f8, n, v, b, d, t, ts, vc, bin, u, l) values (1, 7, 9007199254740993, 0.1, 0.1,
+     12.34, 99, true, '2026-02-28', '13:14:15.123456', '2026-02-28 10:14:15.123-0300', 'Ação d''água \\ 100%', 0x00ff,
+     0b8a3f0e-1111-4222-8333-444455556666, [1, 2])",
+    "insert into trevo.tipos (id, i2, i8, f8, n, b, d, t, ts, vc) values (2, -7, -1, -1.5, -0.05, false, '1900-01-01', '00:00:00',
+     '1969-12-31 23:59:59.999+0000', 'ABC')",
+    "insert into trevo.tipos (id) values (3)",
+    "insert into trevo.tipos (id, vc) values (4, 'abc')",
+];
+
 async fn sessions(name: &str) -> Option<(Engine, Engine)> {
     std::env::var("TREVO_TEST_SERVERS").ok()?;
     let dir = std::env::var("TREVO_TEST_DRIVERS").expect("TREVO_TEST_DRIVERS");
@@ -47,6 +75,14 @@ async fn sessions(name: &str) -> Option<(Engine, Engine)> {
             "{{ url = 'jdbc:oracle:thin:@127.0.0.1:56521/FREEPDB1', driver = '{}', user = 'trevo', password = 'trevo', writable = true, include = ['TREVO.*'] }}",
             jar("ojdbc")
         ),
+        "db2" => format!(
+            "{{ url = 'jdbc:db2://127.0.0.1:56500/trevo', driver = '{}', user = 'db2inst1', password = 'trevo', writable = true, include = ['DB2INST1.*'] }}",
+            jar("jcc-")
+        ),
+        "cassandra" => format!(
+            "{{ url = 'jdbc:cassandra://127.0.0.1:56942/system?localdatacenter=datacenter1&requesttimeout=30000', driver = '{}', writable = true, include = ['trevo.*'] }}",
+            jar("cassandra-jdbc")
+        ),
         _ => format!(
             "{{ url = 'jdbc:sqlserver://127.0.0.1:56433;encrypt=false', driver = '{}', user = 'sa', password = 'Trevo-2026', writable = true, include = ['dbo.*'] }}",
             jar("mssql")
@@ -56,10 +92,16 @@ async fn sessions(name: &str) -> Option<(Engine, Engine)> {
     let connector = Arc::new(Connector::default());
     let first = Engine::open(&Config::from_toml(&toml).unwrap(), connector.clone()).await.unwrap();
     assert!(first.members.all()[0].tables.is_ok(), "{:?}", first.members.all()[0].tables);
-    for table in ["tipos", "\"Nota Fiscal\""] {
+    let (before, commands): (&[&str], &[&str]) = match name {
+        "oracle" => (&["tipos", "\"Nota Fiscal\""], &ORACLE),
+        "db2" => (&["tipos", "\"Nota Fiscal\""], &DB2),
+        "cassandra" => (&[], &CASSANDRA),
+        _ => (&["tipos", "\"Nota Fiscal\""], &SQL_SERVER),
+    };
+    for table in before {
         let _ = first.execute_on(name, &format!("drop table {table}")).await;
     }
-    for sql in if name == "oracle" { ORACLE } else { SQL_SERVER } {
+    for sql in commands {
         first.execute_on(name, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     let apart = Config::from_toml(&format!("run_at_source = false\n{toml}")).unwrap();
@@ -115,4 +157,45 @@ async fn sql_server() {
         "2|-1|-0.05|1900-01-01|1969-12-31T23:59:59.999999|1969-12-31T23:59:59.999999Z|ABC|",
     ];
     everything("sqlserver", "sqlserver.tipos", expected).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn db2() {
+    let expected = [
+        "1|9007199254740993|12.34|2026-02-28|2026-02-28T13:14:15.123456|2026-02-28T13:14:15.123456|Ação d'água \\ 100%|texto",
+        "2|-1|-0.05|1900-01-01|1969-12-31T23:59:59.999999|1969-12-31T23:59:59.999999|ABC|",
+    ];
+    everything("db2", "db2.tipos", expected).await;
+}
+
+/// No joins, no transactions and hardly any filter: everything else is up to Trevo.
+#[tokio::test(flavor = "multi_thread")]
+async fn cassandra() {
+    let Some((e, apart)) = sessions("cassandra").await else { return };
+    let t = "cassandra.trevo.tipos";
+    let sql = format!("select id, i2, i8, f4, f8, n, v, b, d, t, ts, vc, u, l from {t} where id < 3 order by id");
+    let expected = [
+        "1|7|9007199254740993|0.1|0.1|12.34000000000000000000|99.00000000000000000000|true|2026-02-28|13:14:15.123456|\
+         2026-02-28T13:14:15.123Z|Ação d'água \\ 100%|0b8a3f0e-1111-4222-8333-444455556666|[1, 2]",
+        "2|-7|-1|∅|-1.5|-0.05000000000000000000|∅|false|1900-01-01|00:00:00|1969-12-31T23:59:59.999Z|ABC|∅|∅",
+    ];
+    assert_eq!(rows(&e, &sql).await, expected);
+    assert_eq!(rows(&e, "select id from cassandra.trevo.notas where \"Número\" = 5").await, ["6"]);
+    let filters = common::filters_agree(&e, &apart, &[t]).await;
+    let queries = common::sources_agree(&e, &apart, &[t]).await;
+    assert!(filters > 100 && queries > 100, "only {filters} and {queries}");
+    for (condition, sent) in [
+        ("id = 1 and vc = 'ABC'", "WHERE \"id\" = 1 AND \"vc\" = 'ABC' ALLOW FILTERING"),
+        ("id in (1, 2)", "WHERE \"id\" IN (1, 2)"),
+        ("vc = 'it''s'", "WHERE \"vc\" = 'it''s' ALLOW FILTERING"),
+    ] {
+        let plan = rows(&e, &format!("explain select id from {t} where {condition}")).await.join("\n");
+        assert!(plan.contains(sent), "{plan}");
+    }
+    assert_eq!(rows(&e, &format!("select a.id from {t} a join {t} b on a.id = b.id + 1 order by 1")).await, ["2", "3", "4"]);
+    let native = "select vc from remote('cassandra', 'select id, vc from trevo.tipos where id = 1') where vc like 'A%'";
+    assert_eq!(rows(&e, native).await, ["Ação d'água \\ 100%"]);
+    assert_eq!(rows(&e, &native.replace("'A%'", "'x%'")).await.len(), 0);
+    assert!(error(&e, &format!("select np('cassandra', 'id') from {t}")).await.contains("no expressions"));
+    assert!(error(&e, &format!("delete from {t}")).await.contains("no transactions"));
 }

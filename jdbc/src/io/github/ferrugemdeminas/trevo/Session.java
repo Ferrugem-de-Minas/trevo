@@ -87,8 +87,12 @@ final class Session {
     }
 
     private Query query(String sql) throws SQLException {
+        return query(sql, ResultSet.TYPE_FORWARD_ONLY);
+    }
+
+    private Query query(String sql, int type) throws SQLException {
         check();
-        Query query = new Query(this, sql);
+        Query query = new Query(this, sql, type != ResultSet.TYPE_FORWARD_ONLY);
         open.add(query);
         return query;
     }
@@ -104,11 +108,11 @@ final class Session {
     }
 
     public Statement createStatement(int type, int concurrency) throws SQLException {
-        return createStatement();
+        return query(null, type).proxy();
     }
 
     public Statement createStatement(int type, int concurrency, int holdability) throws SQLException {
-        return createStatement();
+        return query(null, type).proxy();
     }
 
     public PreparedStatement prepareStatement(String sql) throws SQLException {
@@ -116,11 +120,11 @@ final class Session {
     }
 
     public PreparedStatement prepareStatement(String sql, int type, int concurrency) throws SQLException {
-        return prepareStatement(sql);
+        return (PreparedStatement) query(sql, type).proxy();
     }
 
     public PreparedStatement prepareStatement(String sql, int type, int concurrency, int holdability) throws SQLException {
-        return prepareStatement(sql);
+        return (PreparedStatement) query(sql, type).proxy();
     }
 
     public PreparedStatement prepareStatement(String sql, int keys) throws SQLException {

@@ -134,6 +134,14 @@ impl Source for Postgres {
         Ok(columns)
     }
 
+    async fn estimate(&self, sql: &str) -> Option<u64> {
+        let mut conn = self.connect().await.ok()?;
+        let plan: String = sqlx::query_scalar(&format!("EXPLAIN {sql}")).persistent(false).fetch_one(&mut conn).await.ok()?;
+        let _ = conn.close().await;
+        // Seq Scan on orders  (cost=0.00..18.50 rows=850 width=64)
+        plan.split(" rows=").nth(1)?.split(' ').next()?.parse().ok()
+    }
+
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
         conn.execute("BEGIN").await.map_err(sql_error)?;

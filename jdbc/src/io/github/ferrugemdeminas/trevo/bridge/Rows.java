@@ -28,6 +28,10 @@ final class Rows {
     private final Statement statement;
     private final ResultSet result;
     private final int[] types;
+    /** Where each column is in the result, or 0 when only the number of rows matters. */
+    private final int[] places;
+    /** The drivers that need it are also strict: a smallint is not a long for them. */
+    private final boolean strict;
     private boolean open = true;
 
     Rows(Database database, DataInputStream in) throws SQLException, IOException {
@@ -35,20 +39,31 @@ final class Rows {
         int limit = in.readInt();
         types = new int[in.readInt()];
         for (int i = 0; i < types.length; i++) types[i] = in.readUnsignedByte();
+        places = new int[types.length];
+        String[] names = new String[types.length];
+        boolean named = in.readBoolean();
+        for (int i = 0; i < types.length; i++) {
+            places[i] = i + 1;
+            if (named) names[i] = Bridge.text(in);
+        }
+        strict = named;
         this.database = database;
         connection = database.borrow(false);
         Statement created = null;
+        ResultSet found;
         try {
             created = connection.createStatement();
             created.setFetchSize(PAGE);
             if (limit > 0) created.setMaxRows(limit);
-            result = created.executeQuery(sql);
+            found = created.executeQuery(sql);
+            for (int i = 0; named && i < places.length; i++) places[i] = names[i].isEmpty() ? 0 : found.findColumn(names[i]);
         } catch (SQLException e) {
             Database.quietly(created);
             database.giveBack(connection);
             throw e;
         }
         statement = created;
+        result = found;
     }
 
     /** Writes the next rows. False when there are no more, and the result is closed. */
@@ -59,7 +74,14 @@ final class Rows {
         try {
             while (rows < PAGE && out.size() - start < PAGE_BYTES && result.next()) {
                 out.writeByte(1);
-                for (int i = 0; i < types.length; i++) cell(out, i + 1, types[i]);
+                for (int i = 0; i < types.length; i++) {
+                    if (places[i] > 0) {
+                        cell(out, places[i], types[i]);
+                    } else {
+                        out.writeBoolean(true);
+                        out.writeLong(1);
+                    }
+                }
                 rows++;
             }
         } catch (SQLException | IOException | RuntimeException e) {
@@ -93,6 +115,17 @@ final class Rows {
     }
 
     private void cell(DataOutputStream out, int i, int type) throws SQLException, IOException {
+        if (strict && type >= 2 && type <= 7) {
+            Object v = result.getObject(i);
+            if (some(out, v != null)) Functions.write(out, v, type, "the driver");
+            return;
+        }
+        if (strict && type == 9) {
+            // Trevo asks for it as a text, because the driver drops the fraction of the second.
+            String v = result.getString(i);
+            if (some(out, v != null)) out.writeLong(LocalTime.parse(v).toNanoOfDay() / 1000);
+            return;
+        }
         switch (type) {
             case 1: {
                 boolean v = result.getBoolean(i);
@@ -151,7 +184,7 @@ final class Rows {
         return present;
     }
 
-    private static long micros(Instant t) {
+    static long micros(Instant t) {
         return Math.addExact(Math.multiplyExact(t.getEpochSecond(), 1_000_000L), t.getNano() / 1000);
     }
 

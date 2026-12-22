@@ -5,6 +5,8 @@ import java.sql.*;
 import java.time.*;
 import io.github.ferrugemdeminas.trevo.TrevoConnection;
 import io.github.ferrugemdeminas.trevo.TrevoDataSource;
+import io.github.ferrugemdeminas.trevo.function.AggregateFunction;
+import io.github.ferrugemdeminas.trevo.function.RowFunction;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -53,6 +55,7 @@ public class DriverTest {
             test("metadata", () -> metadata(c));
             test("parameters", () -> parameters(c));
             test("paging and max rows", () -> paging(c));
+            test("going back", () -> scroll(c));
             test("cancel and timeout", () -> cancel(c));
             test("read only", () -> {
                 equal(true, c.isReadOnly());
@@ -63,6 +66,7 @@ public class DriverTest {
             test("sources at run time", () -> sources(c));
         }
         test("properties", DriverTest::properties);
+        test("functions in Java", DriverTest::functions);
         test("writes", DriverTest::writes);
         test("data source and pool", DriverTest::pool);
         // The JAR of H2, which test.sh downloads.
@@ -170,6 +174,116 @@ public class DriverTest {
             ResultSet old = s.executeQuery("select 1");
             s.executeQuery("select 2");
             fails("closed", old::next);
+        }
+    }
+
+    static void scroll(Connection c) throws Exception {
+        equal(true, c.getMetaData().supportsResultSetType(ResultSet.TYPE_SCROLL_INSENSITIVE));
+        // Several pages, so that going to the end has to fetch them.
+        String sql = "select id from vendas.pedidos where id <= 20000 order by id";
+        try (Statement s = c.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY); ResultSet r = s.executeQuery(sql)) {
+            equal(ResultSet.TYPE_SCROLL_INSENSITIVE, r.getType());
+            equal(ResultSet.TYPE_SCROLL_INSENSITIVE, s.getResultSetType());
+            equal(true, r.isBeforeFirst());
+            equal(false, r.previous());
+            equal(true, r.next() && r.isFirst() && r.next());
+            equal(2, r.getInt(1));
+            equal(true, r.previous());
+            equal(1, r.getInt(1));
+            equal(true, r.last() && r.isLast());
+            equal(20000, r.getInt(1));
+            equal(20000, r.getRow());
+            equal(false, r.next());
+            equal(true, r.isAfterLast());
+            equal(0, r.getRow());
+            fails("", () -> r.getInt(1));
+            equal(true, r.previous());
+            equal(20000, r.getInt(1));
+            equal(true, r.absolute(9000) && r.relative(-1000));
+            equal(8000, r.getInt(1));
+            equal(true, r.absolute(-1));
+            equal(20000, r.getInt(1));
+            equal(false, r.absolute(20001));
+            equal(true, r.isAfterLast());
+            equal(false, r.absolute(-20001));
+            equal(true, r.isBeforeFirst());
+            r.afterLast();
+            int count = 0;
+            for (int expected = 20000; r.previous(); expected--, count++) equal(expected, r.getInt(1));
+            equal(20000, count);
+            equal(true, r.first());
+            equal(1, r.getInt(1));
+            equal(false, r.relative(Integer.MIN_VALUE));
+        }
+        try (PreparedStatement s = c.prepareStatement("select id from vendas.pedidos where id < ?", ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY)) {
+            s.setInt(1, -1);
+            try (ResultSet r = s.executeQuery()) {
+                equal(false, r.first() || r.last() || r.isBeforeFirst() || r.isAfterLast() || r.next());
+            }
+        }
+        try (Statement s = c.createStatement(); ResultSet r = s.executeQuery("select 1")) {
+            equal(ResultSet.TYPE_FORWARD_ONLY, r.getType());
+            fails("TYPE_SCROLL_INSENSITIVE", r::previous);
+        }
+    }
+
+    /** What its arguments are, or an error when the first is negative. */
+    public static class Describe implements RowFunction {
+        public Object call(Object... arguments) {
+            if (arguments.length > 0 && arguments[0] instanceof Long && (Long) arguments[0] < 0) throw new IllegalArgumentException("negative");
+            StringBuilder out = new StringBuilder();
+            for (Object a : arguments) out.append(a == null ? "null" : a.getClass().getSimpleName() + "=" + a).append(' ');
+            return out.toString().strip();
+        }
+    }
+
+    public static class Same implements RowFunction {
+        public Object call(Object... arguments) { return arguments[0]; }
+    }
+
+    public static class Median implements AggregateFunction {
+        private final List<BigDecimal> all = new ArrayList<>();
+
+        public void add(Object value) {
+            if (value != null) all.add(new BigDecimal(value.toString()));
+        }
+
+        public Object result() {
+            all.sort(null);
+            return all.isEmpty() ? null : all.get(all.size() / 2);
+        }
+    }
+
+    static void functions() throws Exception {
+        String here = Path.of(DriverTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        Properties p = new Properties();
+        p.setProperty("source.metas", "sqlite:" + Path.of("dev/metas.sqlite").toAbsolutePath());
+        String[][] all = {{"what", "Describe", "text"}, {"day", "Same", "date"}, {"moment", "Same", "timestamp"}, {"amount", "Same", "decimal(10,2)"},
+            {"number", "Same", "int"}, {"median", "Median", "decimal(10, 2)"}, {"absent", "Absent", "int"}};
+        for (String[] f : all) {
+            p.setProperty("function." + f[0] + ".class", "DriverTest$" + f[1]);
+            p.setProperty("function." + f[0] + ".jar", here);
+            p.setProperty("function." + f[0] + ".returns", f[2]);
+        }
+        p.setProperty("function.median.aggregate", "true");
+        try (Connection c = DriverManager.getConnection("jdbc:trevo:", p); Statement s = c.createStatement()) {
+            String sql = "select what(1, 'é', 1.5, true, null, date '2026-02-28', timestamp '2026-02-28 13:14:15.123456')";
+            try (ResultSet r = s.executeQuery(sql)) {
+                r.next();
+                equal("Long=1 String=é BigDecimal=1.5 Boolean=true null LocalDate=2026-02-28 LocalDateTime=2026-02-28T13:14:15.123456",
+                        r.getString(1).replace("Double", "BigDecimal"));
+            }
+            sql = "select day(date '1900-01-01') a, moment(timestamp '1969-12-31 23:59:59.999999') b, amount(12.34) c, number(null) d, number(7) e";
+            equal("1900-01-01|1969-12-31 23:59:59.999999|12.34|null|7", rows(s.executeQuery(sql), "a", "b", "c", "d", "e"));
+            sql = "select v % 2 g, median(v) m, median(v) filter (where v > 100) n from generate_series(1, 9) t(v) group by 1 order by 1";
+            equal("0|6.00|null 1|5.00|null", rows(s.executeQuery(sql), "g", "m", "n"));
+            equal("null", rows(s.executeQuery("select median(v) m from generate_series(1, 9) t(v) where v > 10"), "m"));
+            // More rows than a batch.
+            equal("100000", rows(s.executeQuery("select count(*) n from generate_series(1, 100000) t(v) where number(v) = v"), "n"));
+            fails("negative", () -> s.executeQuery("select what(v) from generate_series(-1, 1) t(v)").next());
+            fails("not of the type", () -> s.executeQuery("select day('x')").next());
+            fails("not of the type", () -> s.executeQuery("select number(1.5)").next());
+            fails("no class", () -> s.executeQuery("select absent(1)").next());
         }
     }
 

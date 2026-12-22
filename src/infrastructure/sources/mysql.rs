@@ -134,6 +134,28 @@ impl Source for Mysql {
         Ok(columns)
     }
 
+    async fn estimate(&self, sql: &str) -> Option<u64> {
+        // Only the steps of a join are known, not what an aggregation gives.
+        if sql.contains(" GROUP BY ") || sql.contains(" LIMIT ") {
+            return None;
+        }
+        let mut conn = self.connect().await.ok()?;
+        let steps = sqlx::query(&format!("EXPLAIN {sql}")).persistent(false).fetch_all(&mut conn).await.ok()?;
+        let _ = conn.close().await;
+        let mut total = 1.0;
+        for step in &steps {
+            let rows = step
+                .try_get::<Option<u64>, _>("rows")
+                .or_else(|_| step.try_get::<Option<i64>, _>("rows").map(|r| r.map(|r| r as u64)));
+            // Without tables, or without matches.
+            let Some(rows) = rows.ok()? else { continue };
+            // MariaDB doesn't tell this.
+            let kept = step.try_get::<Option<f64>, _>("filtered").ok().flatten().unwrap_or(100.0);
+            total *= rows as f64 * kept / 100.0;
+        }
+        Some(total.ceil() as u64)
+    }
+
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         let mut conn = connecting(MySqlConnection::connect_with(&self.options)).await?;
         conn.execute("START TRANSACTION").await.map_err(sql_error)?;

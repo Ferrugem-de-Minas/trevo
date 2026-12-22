@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 
-use crate::application::ports::{Batches, Connect, Source, SourceSettings, Writer};
+use crate::application::ports::{Batches, Callable, Connect, JavaFunction, Source, SourceSettings, Writer};
 use crate::domain::dialect::Dialect;
 use crate::domain::types::{arrow_schema, type_args, ColType, Column, Filter, Key, Mapping, Table, WIDE_DECIMAL, X};
 use crate::domain::values::{BatchBuilder, Cells};
@@ -49,6 +49,10 @@ impl Connect for Connector {
                     .into(),
             ),
         })
+    }
+
+    fn function(&self, settings: &JavaFunction) -> Arc<dyn Callable> {
+        Arc::new(jdbc::Function::new(settings.clone(), self.bridge.clone()))
     }
 }
 

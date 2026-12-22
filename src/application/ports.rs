@@ -1,15 +1,16 @@
 //! What the application needs from the outside. The infrastructure implements it.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use tokio::sync::mpsc::Sender;
 
 use super::scan::Scan;
 use crate::domain::dialect::Dialect;
-use crate::domain::types::{Column, Table};
+use crate::domain::types::{ColType, Column, Table};
 
 pub const DEFAULT_MEMORY_MB: usize = 1024;
 
@@ -70,13 +71,44 @@ pub struct Settings {
     pub run_at_source: bool,
     /// How long a result may be reused. Zero turns it off.
     pub cache: std::time::Duration,
-    /// Name -> definition in SQL, with the arguments as $1, $2...
-    pub functions: BTreeMap<String, String>,
+    pub functions: BTreeMap<String, FunctionSettings>,
+}
+
+/// A function of the user.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FunctionSettings {
+    /// Its definition in SQL, with the arguments as $1, $2...
+    Sql(String),
+    Java(JavaFunction),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JavaFunction {
+    pub class: String,
+    pub jars: Vec<String>,
+    pub returns: ColType,
+    /// Whether it takes a group of rows instead of one.
+    pub aggregate: bool,
+}
+
+/// A function that runs outside the engine.
+#[async_trait]
+pub trait Callable: Send + Sync {
+    /// Gives an array with `rows` values. The arrays have the type `ty.arrow()`. With `groups`,
+    /// there is one argument, and each result takes the values in those positions.
+    async fn call(
+        &self,
+        arguments: &[(ColType, ArrayRef)],
+        groups: Option<&[Range<usize>]>,
+        rows: usize,
+    ) -> Result<ArrayRef, String>;
 }
 
 /// Finds the adapter for a source.
 pub trait Connect: Send + Sync {
     fn connect(&self, settings: &SourceSettings) -> Result<Arc<dyn Source>, String>;
+
+    fn function(&self, settings: &JavaFunction) -> Arc<dyn Callable>;
 }
 
 /// A database: lists its tables, describes a query and streams rows as Arrow batches.
@@ -112,6 +144,11 @@ pub trait Source: Send + Sync + std::fmt::Debug {
 
     /// A quick guess of the size of a table that `tables` could not tell.
     async fn estimate_rows(&self, _table: &Table) -> Option<u64> {
+        None
+    }
+
+    /// How many rows the database expects a `request` to give, without running it.
+    async fn estimate(&self, _request: &str) -> Option<u64> {
         None
     }
 

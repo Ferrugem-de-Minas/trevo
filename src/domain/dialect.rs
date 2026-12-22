@@ -15,6 +15,9 @@ pub enum Dialect {
     /// A database Trevo knows nothing about except what it uses to quote names,
     /// reached through its JDBC driver.
     Unknown(char),
+    /// CQL looks like SQL, but has no joins, subqueries or free conditions. The
+    /// JDBC connector writes its queries.
+    Cassandra,
     /// Not SQL: MongoDB, Splunk, ServiceNow. Their connectors translate filters themselves.
     Documents,
 }
@@ -30,6 +33,8 @@ impl Dialect {
             Dialect::SqlServer
         } else if name.starts_with("ansi") || name.starts_with("db2") || has(&["h2", "hsql", "derby"]) {
             Dialect::Ansi
+        } else if has(&["cassandra"]) {
+            Dialect::Cassandra
         } else {
             Dialect::Unknown(quote)
         }
@@ -70,7 +75,7 @@ impl Dialect {
             Dialect::SqlServer => (format!("TOP ({n}) "), String::new()),
             Dialect::Oracle | Dialect::Ansi => (String::new(), format!(" FETCH FIRST {n} ROWS ONLY")),
             // The driver is told to stop instead.
-            Dialect::Unknown(_) | Dialect::Documents => Default::default(),
+            Dialect::Unknown(_) | Dialect::Documents | Dialect::Cassandra => Default::default(),
             _ => (String::new(), format!(" LIMIT {n}")),
         }
     }
@@ -148,7 +153,12 @@ impl Dialect {
     /// Whether joins and aggregations may run there. SQLite is out because it can
     /// add up a text as zero without complaining.
     pub fn runs_whole_queries(self) -> bool {
-        !matches!(self, Dialect::Sqlite | Dialect::Unknown(_) | Dialect::Documents)
+        !matches!(self, Dialect::Sqlite | Dialect::Unknown(_) | Dialect::Documents | Dialect::Cassandra)
+    }
+
+    /// Whether `np()` may put an expression there.
+    pub fn takes_expressions(self) -> bool {
+        !matches!(self, Dialect::Documents | Dialect::Cassandra)
     }
 }
 

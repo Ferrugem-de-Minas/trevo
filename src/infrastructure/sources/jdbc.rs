@@ -5,7 +5,8 @@
 //! operation, arguments. Answer: u32 id, u8 status (0 ok, 1 error), result.
 //! Text is a u32 length plus UTF-8.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -17,7 +18,13 @@ use tokio::sync::{oneshot, OnceCell};
 
 use super::*;
 use crate::application::ports::JdbcSettings;
-use crate::domain::values::Value;
+use crate::application::scan::Scan;
+use crate::domain::condition::{Condition, Op};
+use crate::domain::json;
+use crate::domain::literal::comparable;
+use crate::domain::values::{value, Value};
+use datafusion::arrow::array::ArrayRef;
+use datafusion::common::ScalarValue;
 
 mod op {
     pub const OPEN: u8 = 1;
@@ -30,6 +37,7 @@ mod op {
     pub const EXECUTE: u8 = 8;
     pub const COMMIT: u8 = 9;
     pub const DISCARD: u8 = 10;
+    pub const CALL: u8 = 11;
 }
 
 type Answer = Result<Vec<u8>, String>;
@@ -211,6 +219,26 @@ fn mapping(dialect: Dialect, native: &str, code: i32, size: i32, scale: i32) -> 
     let same = |ty| Mapping::new(ty, X, Filter::Expr(X.into()), Key::plain());
     let opaque = |ty| Mapping::opaque(ty, X);
     let native = native.to_lowercase();
+    if dialect == Dialect::Cassandra {
+        // Only these are compared there: see `cql`.
+        return match native.as_str() {
+            "boolean" => Mapping { key: None, ..same(ColType::Bool) },
+            "int" => Mapping { key: None, ..same(ColType::Int32) },
+            "bigint" => Mapping { key: None, ..same(ColType::Int64) },
+            "text" | "varchar" | "ascii" => Mapping { key: None, ..same(ColType::Text) },
+            "tinyint" | "smallint" => opaque(ColType::Int16),
+            "counter" => opaque(ColType::Int64),
+            "float" => opaque(ColType::Float32),
+            "double" => opaque(ColType::Float64),
+            "decimal" | "varint" => opaque(WIDE_DECIMAL),
+            "date" => opaque(ColType::Date),
+            "time" => opaque(ColType::Time),
+            // A moment, whatever the driver says.
+            "timestamp" => opaque(ColType::TimestampTz),
+            "blob" => opaque(ColType::Binary),
+            _ => opaque(ColType::Text),
+        };
+    }
     match code {
         // BIT(n) is a string of bits for some.
         -7 if size > 1 && dialect != Dialect::SqlServer => opaque(ColType::Text),
@@ -272,6 +300,13 @@ impl Source for Jdbc {
             }
             unique(&mut columns);
             let q = known.dialect;
+            // The key alone is all that a list may look for in Cassandra.
+            if q == Dialect::Cassandra && columns.iter().filter(|c| c.pk.is_some()).count() == 1 {
+                columns
+                    .iter_mut()
+                    .filter(|c| c.pk.is_some() && c.map.filter != Filter::No)
+                    .for_each(|c| c.map.key = Key::plain());
+            }
             let relation = match schema.is_empty() {
                 true => q.quote(&name),
                 false => format!("{}.{}", q.quote(&schema), q.quote(&name)),
@@ -294,12 +329,32 @@ impl Source for Jdbc {
         Ok(columns)
     }
 
+    fn request(&self, scan: &Scan) -> String {
+        match self.dialect() {
+            Dialect::Cassandra => cql(scan),
+            dialect => scan.sql(dialect),
+        }
+    }
+
+    fn subquery(&self, query: &str) -> String {
+        match self.dialect() {
+            // It has no subqueries. The columns are found by name in the result.
+            Dialect::Cassandra => format!("{CQL}{query}"),
+            _ => format!("(\n{query}\n) trevo_q"),
+        }
+    }
+
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {
         let query = self.call(op::QUERY, |args| {
             put(args, sql);
             args.extend(0u32.to_be_bytes());
             args.extend((columns.len() as u32).to_be_bytes());
             args.extend(columns.iter().map(|c| c.ty().code()));
+            let by_name = self.dialect() == Dialect::Cassandra;
+            args.push(by_name as u8);
+            for c in columns.iter().filter(|_| by_name) {
+                put(args, if c.map.select == "1" { "" } else { c.real.as_ref().unwrap_or(&c.name) });
+            }
         });
         let cursor = In(&query.await?).u32()?.to_be_bytes();
         let bridge = self.bridge.clone();
@@ -337,6 +392,133 @@ impl Source for Jdbc {
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         let answer = self.call(op::BEGIN, |_| {}).await?;
         Ok(Box::new(Transaction { id: In(&answer).u32()?.to_be_bytes(), bridge: self.bridge.clone(), open: true }))
+    }
+}
+
+/// Marks a query of the user, which goes as it is.
+const CQL: &str = "/* remote */ ";
+
+/// Cassandra only filters by what its keys and `ALLOW FILTERING` permit: one
+/// condition per column, and only equalities here.
+fn cql(scan: &Scan) -> String {
+    let q = Dialect::Cassandra;
+    if scan.from.starts_with(CQL) {
+        return scan.from.to_string();
+    }
+    let select = scan.columns.iter().map(|c| match c.ty() {
+        // The driver drops the fraction of the second.
+        ColType::Time => format!("CAST({0} AS text) AS {0}", c.quoted(q)),
+        _ => c.quoted(q),
+    });
+    let select: Vec<_> = select.collect();
+    let select = if select.is_empty() { "*".to_string() } else { select.join(", ") };
+    let mut filters: BTreeMap<usize, String> = BTreeMap::new();
+    let mut list = None;
+    let mut waiting = scan.conditions();
+    while let Some(condition) = waiting.pop() {
+        let constant = |i: usize, v: &ScalarValue| {
+            let ty = scan.columns[i].ty();
+            let plain = matches!(ty, ColType::Text | ColType::Int32 | ColType::Int64 | ColType::Bool);
+            let known = scan.columns[i].map.filter != Filter::No && plain;
+            known.then(|| comparable(v, ty, q)).flatten()
+        };
+        match condition {
+            Condition::And(all) => waiting.extend(all),
+            Condition::Compare(i, Op::Eq, v) => {
+                if let Some(v) = constant(i, &v) {
+                    filters.entry(i).or_insert_with(|| format!("{} = {v}", scan.columns[i].quoted(q)));
+                }
+            }
+            // A list only works for the key, and alone.
+            Condition::In(i, values) if scan.columns[i].map.key.is_some() && values.len() <= 1000 => {
+                let values: Option<Vec<_>> = values.iter().map(|v| constant(i, v)).collect();
+                list = values.map(|v| format!("{} IN ({})", scan.columns[i].quoted(q), v.join(", ")));
+            }
+            _ => {}
+        }
+    }
+    let mut cql = format!("SELECT {select} FROM {}", scan.from);
+    if let Some(list) = list.filter(|_| filters.is_empty()) {
+        cql.push_str(&format!(" WHERE {list}"));
+    } else if !filters.is_empty() {
+        cql.push_str(&format!(" WHERE {}", filters.into_values().collect::<Vec<_>>().join(" AND ")));
+    }
+    if let Some(n) = scan.limit {
+        cql.push_str(&format!(" LIMIT {n}"));
+    }
+    if cql.contains(" WHERE ") && !cql.contains(" IN (") {
+        cql.push_str(" ALLOW FILTERING");
+    }
+    cql
+}
+
+/// A function of the user, written in Java.
+pub struct Function {
+    settings: JavaFunction,
+    bridge: Arc<Bridge>,
+}
+
+impl Function {
+    pub fn new(settings: JavaFunction, bridge: Arc<Bridge>) -> Self {
+        Self { settings, bridge }
+    }
+}
+
+#[async_trait]
+impl Callable for Function {
+    async fn call(
+        &self,
+        arguments: &[(ColType, ArrayRef)],
+        groups: Option<&[Range<usize>]>,
+        rows: usize,
+    ) -> Result<ArrayRef, String> {
+        let f = &self.settings;
+        let mut args = vec![];
+        put(&mut args, &f.class);
+        args.extend((f.jars.len() as u32).to_be_bytes());
+        f.jars.iter().for_each(|j| put(&mut args, j));
+        args.extend([f.aggregate as u8, f.returns.code()]);
+        args.extend((rows as u32).to_be_bytes());
+        args.extend((arguments.len() as u32).to_be_bytes());
+        args.extend(arguments.iter().map(|(ty, _)| ty.code()));
+        for row in 0..rows {
+            match groups {
+                Some(groups) => {
+                    let (ty, values) = &arguments[0];
+                    args.extend((groups[row].len() as u32).to_be_bytes());
+                    groups[row].clone().for_each(|i| put_value(&mut args, value(values.as_ref(), i, *ty)));
+                }
+                None => arguments.iter().for_each(|(ty, values)| put_value(&mut args, value(values.as_ref(), row, *ty))),
+            }
+            if args.len() > MAX_CALL {
+                return Err(format!("too many values at once for the function {}", f.class));
+            }
+        }
+        let answer = self.bridge.call(op::CALL, &args).await?;
+        let mut r = In(&answer);
+        let column = json::column("result".into(), "result".into(), f.returns, "");
+        let mut batch = BatchBuilder::new(&[column]);
+        for _ in 0..rows {
+            batch.push(&vec![r.value(f.returns)?])?;
+        }
+        Ok(batch.finish()?.column(0).clone())
+    }
+}
+
+/// Half of the memory of the Java process.
+const MAX_CALL: usize = 256 * 1024 * 1024;
+
+fn put_value(out: &mut Vec<u8>, value: Value) {
+    out.push((value != Value::Null) as u8);
+    match value {
+        Value::Null => {}
+        Value::Int(v) => out.extend(v.to_be_bytes()),
+        Value::Float(v) => out.extend(v.to_bits().to_be_bytes()),
+        Value::Text(v) => put(out, &v),
+        Value::Bytes(v) => {
+            out.extend((v.len() as u32).to_be_bytes());
+            out.extend(v);
+        }
     }
 }
 
