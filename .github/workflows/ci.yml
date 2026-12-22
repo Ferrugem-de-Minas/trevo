@@ -29,8 +29,11 @@ jobs:
       - run: docker compose -f dev/docker-compose.yml up -d --wait
         env: { MONGO_TAG: "8" }
       - run: sqlite3 dev/metas.sqlite < dev/fixtures/sqlite.sql
+      # Maven Central refuses the machines of GitHub when they ask too much.
+      - uses: actions/cache@v4
+        with: { path: dist/drivers, key: "drivers-${{ hashFiles('dev/drivers.sh') }}" }
       - run: |
-          dev/drivers.sh dist/drivers
+          dev/drivers.sh dist/drivers all
           javac --release 11 -encoding UTF-8 -d dist/bridge jdbc/src/io/github/ferrugemdeminas/trevo/bridge/*.java
       - run: cargo test --locked
         env:
@@ -48,6 +51,9 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - run: docker compose -f dev/servers.yml up -d --wait
+      # Maven Central refuses the machines of GitHub when they ask too much.
+      - uses: actions/cache@v4
+        with: { path: dist/drivers, key: "drivers-${{ hashFiles('dev/drivers.sh') }}" }
       - run: |
           dev/drivers.sh dist/drivers all
           javac --release 11 -encoding UTF-8 -d dist/bridge jdbc/src/io/github/ferrugemdeminas/trevo/bridge/*.java
@@ -119,6 +125,10 @@ jobs:
         with: { pattern: "native-*", path: dist/native, merge-multiple: true }
       - run: docker compose -f dev/docker-compose.yml up -d --wait
       - run: sqlite3 dev/metas.sqlite < dev/fixtures/sqlite.sql
+      # Maven Central refuses the machines of GitHub when they ask too much.
+      - uses: actions/cache@v4
+        with: { path: dist/drivers, key: "drivers-${{ hashFiles('dev/drivers.sh') }}" }
+      - run: dev/drivers.sh dist/drivers all
       - run: jdbc/test.sh
       - uses: actions/upload-artifact@v4
         with: { name: jar, path: "dist/*.jar", if-no-files-found: error, retention-days: 7 }

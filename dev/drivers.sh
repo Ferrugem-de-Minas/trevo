@@ -4,7 +4,7 @@
 set -eu
 mkdir -p "$1"
 cd "$1"
-get() { [ -f "$(basename "$1")" ] || curl -fsSLO --retry 3 "https://repo1.maven.org/maven2/$1"; }
+get() { [ -f "$(basename "$1")" ] || curl -fsSLO --retry 6 --retry-delay 20 "https://repo1.maven.org/maven2/$1"; }
 get com/h2database/h2/2.3.232/h2-2.3.232.jar
 get org/hsqldb/hsqldb/2.7.4/hsqldb-2.7.4.jar
 get org/apache/derby/derby/10.16.1.1/derby-10.16.1.1.jar
