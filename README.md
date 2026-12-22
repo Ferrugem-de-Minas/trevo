@@ -22,7 +22,7 @@ A *trevo* is a cloverleaf: the place where roads cross.
 ## Use it in DBeaver
 
 1. Download `trevo-jdbc-….jar` from the [latest release](https://github.com/Ferrugem-de-Minas/trevo/releases/latest).
-   It has the engine for Linux and macOS (x86_64 and arm64) and for Windows (x86_64).
+   It has the engine inside; the release notes list the systems it runs on.
 2. Write a `trevo.toml` with your databases:
 
    ```toml

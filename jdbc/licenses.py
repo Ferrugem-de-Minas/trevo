@@ -2,6 +2,9 @@
 """Writes the licenses of the Rust libraries inside the engine, which go in the JAR."""
 import json, pathlib, subprocess, sys
 
+# Windows would use a code page.
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+
 platforms = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 command = ["cargo", "metadata", "--format-version", "1", "--locked"]
 for p in platforms:
@@ -28,7 +31,7 @@ for p in sorted((packages[i] for i in found), key=lambda p: (p["name"], p["versi
     folder = pathlib.Path(p["manifest_path"]).parent
     for f in sorted(folder.iterdir()):
         if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT", "UNLICENSE")):
-            texts.setdefault(f.read_text(errors="replace").strip(), []).append(name)
+            texts.setdefault(f.read_text(encoding="utf-8", errors="replace").strip(), []).append(name)
 for text, names in texts.items():
     print("\n" + "=" * 80 + "\n" + ", ".join(names) + "\n" + "=" * 80 + "\n\n" + text)
 if len(found) < 100:

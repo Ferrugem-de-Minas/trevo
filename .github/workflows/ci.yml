@@ -42,6 +42,9 @@ jobs:
           # One job for both: macOS machines are scarce.
           - { os: macos-latest, targets: "macos-arm64=aarch64-apple-darwin macos-x86_64=x86_64-apple-darwin" }
     runs-on: ${{ matrix.os }}
+    # GitHub often has no macOS machine to give. The JAR then goes out without it, the
+    # release says so, and running that job again completes the same release.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     defaults:
       run:
         shell: bash
@@ -71,6 +74,7 @@ jobs:
 
   jar:
     needs: engine
+    if: ${{ always() && needs.engine.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -86,8 +90,8 @@ jobs:
         with: { name: jar, path: "dist/*.jar", if-no-files-found: error, retention-days: 7 }
 
   release:
-    if: github.event_name == 'push'
     needs: [test, jar]
+    if: ${{ always() && github.event_name == 'push' && needs.test.result == 'success' && needs.jar.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -99,5 +103,14 @@ jobs:
         with: { name: jar, path: out }
       - run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if gh release view "v$version" >/dev/null 2>&1; then echo "v$version is already published"; exit 0; fi
-          gh release create "v$version" out/*.jar --target "$GITHUB_SHA" --title "Trevo $version" --notes "$(git log -1 --format=%B)"
+          jar=$(ls out/*.jar)
+          systems=$(unzip -Z1 "$jar" | sed -n 's#^native/\([^/]*\)/trevo.*#\1#p' | sort | paste -sd, | sed 's/,/, /g')
+          { cat docs/release-notes.md; printf '\nThis JAR has the engine for: %s.\n' "$systems"; } > notes.md
+          if ! gh release view "v$version" >/dev/null 2>&1; then
+            gh release create "v$version" "$jar" --target "$GITHUB_SHA" --title "Trevo $version" --notes-file notes.md
+          elif [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/v$version" --jq .sha)" = "$GITHUB_SHA" ]; then
+            gh release upload "v$version" "$jar" --clobber
+            gh release edit "v$version" --notes-file notes.md
+          else
+            echo "v$version is already published"
+          fi

@@ -22,7 +22,7 @@ O nome vem do trevo rodoviário: o lugar onde as estradas se cruzam.
 ## Usar no DBeaver
 
 1. Baixe o `trevo-jdbc-….jar` da [última versão](https://github.com/Ferrugem-de-Minas/trevo/releases/latest).
-   Ele traz o motor para Linux e macOS (x86_64 e arm64) e para Windows (x86_64).
+   Ele traz o motor dentro; as notas da versão listam os sistemas em que roda.
 2. Escreva um `trevo.toml` com os seus bancos:
 
    ```toml
