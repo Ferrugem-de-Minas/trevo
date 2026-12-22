@@ -39,16 +39,11 @@ jobs:
           - { os: ubuntu-22.04, targets: "linux-x86_64=x86_64-unknown-linux-gnu" }
           - { os: ubuntu-22.04-arm, targets: "linux-arm64=aarch64-unknown-linux-gnu" }
           - { os: windows-2022, targets: "windows-x86_64=x86_64-pc-windows-msvc" }
-          # One job for both: macOS machines are scarce.
-          - { os: macos-latest, targets: "macos-arm64=aarch64-apple-darwin macos-x86_64=x86_64-apple-darwin" }
     runs-on: ${{ matrix.os }}
-    # GitHub often has no macOS machine to give. The JAR then goes out without it, the
-    # release says so, and running that job again completes the same release.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
-    defaults:
+    defaults: &bash
       run:
         shell: bash
-    steps:
+    steps: &compile_and_try
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -72,8 +67,19 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: "native-${{ matrix.os }}", path: dist/native, if-no-files-found: error, retention-days: 3 }
 
+  # GitHub often has no macOS machine to give. The JAR then goes out without it, the
+  # release says so, and running this job again completes the same release.
+  macos:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, targets: "macos-arm64=aarch64-apple-darwin macos-x86_64=x86_64-apple-darwin" }
+    runs-on: ${{ matrix.os }}
+    defaults: *bash
+    steps: *compile_and_try
+
   jar:
-    needs: engine
+    needs: [engine, macos]
     if: ${{ always() && needs.engine.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
