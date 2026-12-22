@@ -72,7 +72,8 @@ async fn everything(name: &'static str, table: &'static str, expected: [&str; 2]
     let sql = format!("select id, i8, n, d, ts, tz, vc, txt from {table} where id < 3 order by id");
     assert_eq!(rows(&e, &sql).await, expected);
     assert_eq!(rows(&e, &format!("select \"Número\", id from {name}.\"Nota Fiscal\"")).await.len(), 0);
-    let native = format!("select a from remote('{name}', 'select id + 1 as \"a\" from tipos') where a > 3 order by a");
+    let native =
+        format!("select a from remote('{name}', 'select cast(id + 1 as int) as \"a\" from tipos') where a > 3 order by a");
     assert_eq!(rows(&e, &native).await, ["4", "5"]);
     assert!(error(&e, &format!("select * from remote('{name}', 'select nada from tipos')")).await.starts_with("source "));
 
