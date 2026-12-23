@@ -226,6 +226,9 @@ impl Drop for Statement<'_> {
     }
 }
 
+/// A column: its name, the name of its type, and the code, size and scale of it.
+type Described = (String, String, (i32, i32, i32));
+
 #[repr(C)]
 #[derive(Default)]
 struct Moment {
@@ -379,7 +382,7 @@ impl Statement<'_> {
         })
     }
 
-    fn columns(&self) -> Result<Vec<(String, String, (i32, i32, i32), bool)>, String> {
+    fn columns(&self) -> Result<Vec<Described>, String> {
         let mut count = 0;
         // SAFETY: `count` receives the answer.
         self.check(unsafe { (self.m.SQLNumResultCols)(self.stmt, &mut count) })?;
@@ -410,7 +413,7 @@ impl Statement<'_> {
             let native = if fine(ret) { &native[..(bytes.max(0) as usize / 2).min(127)] } else { &[] };
             let name = String::from_utf16_lossy(&name[..(length.max(0) as usize).min(255)]);
             let size = i32::try_from(size).unwrap_or(0);
-            columns.push((name, String::from_utf16_lossy(native), (code as i32, size, scale as i32), nullable != 0));
+            columns.push((name, String::from_utf16_lossy(native), (code as i32, size, scale as i32)));
         }
         Ok(columns)
     }
@@ -623,7 +626,7 @@ impl Source for Odbc {
             // SAFETY: the text ends in a zero.
             s.check(unsafe { (s.m.SQLPrepareW)(s.stmt, text.as_ptr(), NTS) })?;
             let found = s.columns()?.into_iter();
-            let mut columns: Vec<_> = found.map(|(name, native, kind, _)| known.column(name, native, kind, true)).collect();
+            let mut columns: Vec<_> = found.map(|(name, native, kind)| known.column(name, native, kind, true)).collect();
             unique(&mut columns);
             Ok(columns)
         })

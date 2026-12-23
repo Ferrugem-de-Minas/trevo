@@ -15,6 +15,8 @@ pub enum Dialect {
     /// A database Trevo knows nothing about except what it uses to quote names,
     /// reached through its JDBC driver.
     Unknown(char),
+    /// Microsoft Access, through UCanAccess.
+    Access,
     /// CQL looks like SQL, but has no joins, subqueries or free conditions. The
     /// JDBC connector writes its queries.
     Cassandra,
@@ -47,6 +49,7 @@ impl Dialect {
             Dialect::Ansi(Ansi::Derby) => "derby",
             Dialect::Ansi(Ansi::Other) => "ansi",
             Dialect::Unknown(_) => "other",
+            Dialect::Access => "access",
             Dialect::Cassandra => "cassandra",
             Dialect::Documents => "documents",
         }
@@ -56,7 +59,10 @@ impl Dialect {
     pub fn from_product(name: &str, quote: char) -> Dialect {
         let name = name.to_lowercase();
         let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
-        if has(&["oracle"]) {
+        if has(&["access"]) {
+            // Its driver names the database that it uses inside, too.
+            Dialect::Access
+        } else if has(&["oracle"]) {
             Dialect::Oracle
         } else if has(&["sql server", "sqlserver"]) {
             Dialect::SqlServer
@@ -79,7 +85,7 @@ impl Dialect {
 
     pub fn quote(self, ident: &str) -> String {
         match self {
-            Dialect::Mysql => format!("`{}`", ident.replace('`', "``")),
+            Dialect::Mysql | Dialect::Access => format!("`{}`", ident.replace('`', "``")),
             Dialect::Clickhouse => format!("`{}`", ident.replace('\\', "\\\\").replace('`', "\\`")),
             Dialect::Unknown(q) if q != '"' => format!("{q}{}{q}", ident.replace(q, &format!("{q}{q}"))),
             _ => format!("\"{}\"", ident.replace('"', "\"\"")),
@@ -112,7 +118,7 @@ impl Dialect {
             Dialect::SqlServer => (format!("TOP ({n}) "), String::new()),
             Dialect::Oracle | Dialect::Ansi(_) => (String::new(), format!(" FETCH FIRST {n} ROWS ONLY")),
             // The driver is told to stop instead.
-            Dialect::Unknown(_) | Dialect::Documents | Dialect::Cassandra => Default::default(),
+            Dialect::Unknown(_) | Dialect::Access | Dialect::Documents | Dialect::Cassandra => Default::default(),
             _ => (String::new(), format!(" LIMIT {n}")),
         }
     }
@@ -199,7 +205,7 @@ impl Dialect {
     }
 
     pub fn many_rows_per_insert(self) -> bool {
-        !matches!(self, Dialect::Oracle | Dialect::Unknown(_))
+        !matches!(self, Dialect::Oracle | Dialect::Unknown(_) | Dialect::Access)
     }
 
     pub fn delete(self, table: &str, condition: &str) -> String {
@@ -227,7 +233,7 @@ impl Dialect {
     /// Whether joins and aggregations may run there. SQLite is out because it can
     /// add up a text as zero without complaining.
     pub fn runs_whole_queries(self) -> bool {
-        !matches!(self, Dialect::Sqlite | Dialect::Unknown(_) | Dialect::Documents | Dialect::Cassandra)
+        !matches!(self, Dialect::Sqlite | Dialect::Unknown(_) | Dialect::Access | Dialect::Documents | Dialect::Cassandra)
     }
 
     /// Whether `np()` may put an expression there.
@@ -244,6 +250,8 @@ mod tests {
     fn products() {
         assert_eq!(Dialect::from_product("Microsoft SQL Server", '['), Dialect::SqlServer);
         assert_eq!(Dialect::from_product("DB2/LINUXX8664", '"'), Dialect::Ansi(Ansi::Db2));
+        let access = "UCanAccess driver for Microsoft Access databases using HSQLDB";
+        assert_eq!(Dialect::from_product(access, '`'), Dialect::Access);
         assert_eq!(Dialect::from_product("Teradata", '"'), Dialect::Unknown('"'));
     }
 

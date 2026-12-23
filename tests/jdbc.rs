@@ -189,3 +189,43 @@ async fn functions_run_there() {
         assert!(plan.contains("upper(\"VC\") = 'ABC' OR regexp_"), "{plan}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn access() {
+    let Some(dir) = std::env::var("TREVO_TEST_DRIVERS").ok().filter(|_| std::env::var("TREVO_JAR").is_ok()) else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "[sources]\na = {{ url = 'jdbc:ucanaccess://{}/loja.accdb;newdatabaseversion=V2010', driver = '{dir}/ucanaccess-5.1.3-uber.jar', writable = true }}",
+        folder.path().display()
+    );
+    let connector = Arc::new(Connector::default());
+    let e = Engine::open(&Config::from_toml(&toml).unwrap(), connector.clone()).await.unwrap();
+    for sql in [
+        "create table tipos (id long primary key, i2 integer, f8 double, n decimal(10, 2), b yesno, ts datetime, vc text(30), txt memo, m currency)",
+        "insert into tipos values (1, 7, 0.1, 12.34, true, #2026-02-28 13:14:15#, 'Ação d''água \\ 100%', 'texto', 1234.5)",
+        "insert into tipos values (2, -7, -1.5, -0.05, false, #1900-01-01 00:00:00#, 'ABC', 'x', -1)",
+        "insert into tipos (id, vc) values (3, 'abc')",
+        "create table [Nota Fiscal] (id long primary key, [Número] long)",
+    ] {
+        e.execute_on("a", sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    e.refresh("a").await.unwrap();
+    assert_eq!(
+        rows(&e, "select id, i2, f8, n, b, ts, vc, txt, m from a.tipos order by id").await,
+        [
+            "1|7|0.1|12.34|true|2026-02-28T13:14:15|Ação d'água \\ 100%|texto|1234.5000",
+            "2|-7|-1.5|-0.05|false|1900-01-01T00:00:00|ABC|x|-1.0000",
+            "3|∅|∅|∅|false|∅|abc|∅|∅",
+        ]
+    );
+    // Another Java process reads the file, and the driver describes it in another way.
+    let again = Engine::open(&Config::from_toml(&toml).unwrap(), Arc::new(Connector::default())).await.unwrap();
+    assert_eq!(rows(&again, "select m, n, vc from a.tipos where m = 1234.5").await, ["1234.5000|12.34|Ação d'água \\ 100%"]);
+    let apart = Config::from_toml(&format!("run_at_source = false\n{toml}")).unwrap();
+    let apart = Engine::open(&apart, connector).await.unwrap();
+    assert!(common::filters_agree(&e, &apart, &["a.tipos"]).await > 50);
+    assert!(common::sources_agree(&e, &apart, &["a.tipos"]).await > 50);
+    common::run(&e, "insert into a.\"Nota Fiscal\" (id, \"Número\") values (1, 10), (2, 20)", vec![]).await.unwrap();
+    common::run(&e, "update a.\"Nota Fiscal\" set \"Número\" = 30 where id = 2", vec![]).await.unwrap();
+    assert_eq!(rows(&e, "select sum(\"Número\") from a.\"Nota Fiscal\"").await, ["40"]);
+}

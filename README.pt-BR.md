@@ -2,8 +2,8 @@
 
 [English](README.md) | **Português**
 
-Uma consulta SQL em vários bancos ao mesmo tempo: PostgreSQL, MySQL/MariaDB, ClickHouse, SQLite, MongoDB, Splunk, ServiceNow e
-qualquer outro que tenha um driver JDBC, como Oracle e SQL Server.
+Uma consulta SQL em vários bancos ao mesmo tempo: PostgreSQL, MySQL/MariaDB, ClickHouse, SQLite, MongoDB, Splunk, ServiceNow,
+planilhas, arquivos de texto e qualquer outro que tenha um driver JDBC ou ODBC, como Oracle e SQL Server.
 O Trevo é um driver JDBC, então funciona no DBeaver e em outros programas que aceitam drivers JDBC. O motor é escrito em Rust.
 
 ```sql
@@ -19,6 +19,12 @@ O nome vem do trevo rodoviário: o lugar onde as estradas se cruzam.
 
 > **O Trevo só lê até você dizer o contrário.** Um banco só aceita INSERT, UPDATE e DELETE com `writable = true`.
 > Também é novo: confira números importantes na origem antes de confiar neles.
+
+## Experimentar agora
+
+Dê dois cliques no `trevo-jdbc-….jar` da [última versão](https://github.com/Ferrugem-de-Minas/trevo/releases/latest), ou rode
+`java -jar trevo-jdbc-….jar`. Abre uma janela em que você cadastra bancos, escreve consultas, vê o plano delas e exporta o resultado. Ela
+também cria um exemplo com três fontes pequenas, então dá para começar sem nenhum banco. Basta o Java 11 ou mais novo.
 
 ## Usar no DBeaver
 
@@ -45,8 +51,11 @@ O nome vem do trevo rodoviário: o lugar onde as estradas se cruzam.
 
 O `trevo init trevo.toml` escreve o arquivo para você: pergunta sobre cada banco, tenta conectar e guarda a senha criptografada.
 
+No **SQuirreL SQL Client** (5.2, com Java 17), copie o JAR para a pasta `plugins` dele com o nome `trevo.jar` e reinicie. O driver
+aparece na lista, e a janela do Trevo no menu dos plugins.
+
 Em Java, basta `DriverManager.getConnection("jdbc:trevo:/caminho/do/trevo.toml")`. Sem arquivo, use `jdbc:trevo:`
-com uma propriedade por banco, como `source.vendas` = `postgres://…`.
+com uma propriedade por banco, como `source.vendas` = `postgres://…`. O arquivo também pode estar em um endereço: `jdbc:trevo:https://…/trevo.toml`.
 
 ## Nomes
 
@@ -61,7 +70,7 @@ O SQL é o do [DataFusion](https://datafusion.apache.org/user-guide/sql/), parec
 O Trevo manda para cada banco o que dá e faz o resto:
 
 - **Só as colunas** que a consulta usa.
-- **Filtros** de números, datas e booleanos, e igualdade de texto. O Trevo filtra de novo, então uma collation diferente no
+- **Filtros** de números, datas, booleanos e texto, com as funções e as contas que lá dão o mesmo resultado. O Trevo filtra de novo, então uma collation diferente no
   banco não muda o resultado.
 - **As chaves do join.** Ele lê primeiro a tabela menor e pede ao outro banco só as chaves que combinam, até 5.000.
 
@@ -73,6 +82,8 @@ consulta, quantas linhas saem de cada etapa e quantas o Trevo manipula até ali.
 segundos; em tabelas com mais de 5 milhões de linhas, o Trevo usa as estatísticas que o banco guarda. `explain_seconds = 0`, no começo do
 arquivo, desliga a contagem. Uma condição que só o Trevo confere, como `like '%x%'`, continua sendo um palpite. `run_at_source = false`, no começo do `trevo.toml`, tira os
 joins e as agregações dos bancos.
+
+Para mudar isso só em alguns comandos, use `set run_at_source = false`, ou `setRunAtSource(false)` em um comando do Java.
 
 Para escrever uma consulta no SQL do próprio banco, use `remote()`. O resultado entra em joins como qualquer tabela:
 
@@ -131,7 +142,13 @@ logs     = "splunk://ana:${SENHA_LOGS}@splunk.example.com:8089/?earliest=-7d"
 chamados = "servicenow://ana:${SENHA_CHAMADOS}@acme.service-now.com/?tables=incident,problem"
 ```
 
-- **JDBC**: o driver roda em um processo Java próprio. Os testes cobrem Oracle, SQL Server, Db2, Cassandra, H2, HSQLDB e Derby. Os outros
+- **Arquivos**: `file:/home/ana/metas.csv`, uma planilha (`xlsx`, `xlsm`, `xlsb`, `xls`, `ods`), em que cada aba é uma tabela, ou uma pasta. São só para leitura.
+  Uma célula vazia é NULL. Opções: `header=false`, `delimiter=;`, `encoding=windows-1252`, `decimal=comma` e `types=text`, que lê tudo como texto.
+- **ODBC**: `odbc:Driver={PostgreSQL Unicode};Server=db.example.com;Database=vendas`, ou `odbc:DSN=vendas`. O driver precisa estar instalado no sistema.
+  Os testes cobrem PostgreSQL e SQLite.
+- **Access**: use o [UCanAccess](https://github.com/spannm/ucanaccess), o JAR que termina em `-uber.jar`, com `jdbc:ucanaccess:///home/ana/loja.accdb`.
+- **Sybase ASE**: use o [jTDS](https://jtds.sourceforge.net), com `jdbc:jtds:sybase://host:5000/banco`.
+- **JDBC**: o driver roda em um processo Java próprio. Os testes cobrem Oracle, SQL Server, Db2, Sybase, Access, Cassandra, H2, HSQLDB e Derby. Os outros
   bancos recebem só o SQL mais simples, e o Trevo faz o resto.
 - **Cassandra**: use o [driver JDBC](https://github.com/ing-bank/cassandra-jdbc-wrapper/releases) cujo nome termina em `-bundle.jar`.
   O Cassandra só recebe igualdades e o Trevo faz o resto, então outras condições leem a tabela inteira. Para alterar, use `execute on`.
@@ -141,7 +158,7 @@ chamados = "servicenow://ana:${SENHA_CHAMADOS}@acme.service-now.com/?tables=inci
 - **Splunk**: cada índice é uma tabela, com os campos dos eventos mais recentes. Condições em `_time` viram o intervalo da
   busca. O `remote()` recebe uma busca em SPL. `verify=false` aceita um certificado feito pelo próprio servidor.
 - **ServiceNow**: sem `tables=`, só as mais comuns aparecem. O `remote()` recebe `incident?active=true^priority=1`.
-- Splunk e ServiceNow foram testados com servidores que os imitam, não com os reais. Se algo não funcionar,
+- O ServiceNow foi testado com um servidor que o imita, não com um real. Se algo não funcionar,
   [abra uma issue](https://github.com/Ferrugem-de-Minas/trevo/issues).
 
 ## Configuração
@@ -158,13 +175,21 @@ Uma senha pode ser criptografada com `trevo encrypt`, que mostra um texto começ
 `~/.config/trevo/key` (`%APPDATA%\trevo\key` no Windows), ou vem de uma frase em `TREVO_KEY`, que é como o mesmo arquivo
 funciona em outro computador. Isso protege um arquivo que vazou, não um computador invadido.
 
-Funções de outros bancos também funcionam, como `year`, `dateadd`, `iif`, `ifnull`, `len`, `charindex` e `group_concat`. Para achar a mesma
+Funções de outros bancos também funcionam, como `year`, `dateadd`, `iif`, `ifnull`, `len`, `charindex` e `group_concat`. Uma que só
+o banco tem, como `to_char` ou `soundex`, roda lá. Para achar a mesma
 pessoa com duas grafias, existem `match_text(a, b)`, `match_number(a, b, tolerancia)`, `match_date(a, b, segundos)` e `similarity(a, b)`. Você
 pode escrever as suas em SQL:
 
 ```toml
 [functions]
 margem = "($1 - $2) / $1"
+```
+
+Uma função pode ter o SQL de cada tipo de banco, ou de uma fonte, e um `sql` opcional para todo o resto:
+
+```toml
+[functions]
+codigo = { sql = "lpad($1, 8, '0')", at = { postgres = "to_char($1, 'FM00000000')", crm = "lpad($1, 8, '0')" } }
 ```
 
 Ou em Java, para uma linha (`RowFunction`) ou para um grupo (`AggregateFunction`), compiladas com o JAR do Trevo no classpath:
@@ -196,6 +221,19 @@ try (var connection = source.getConnection()) {
 }
 ```
 
+Uma consulta também pode ser montada em Java, um passo por vez, e juntada com o que o seu programa já tem:
+
+```java
+trevo.putTable("escolhidos", qualquerResultSet);         // as linhas de qualquer outro driver, só nesta conexão
+var gasto = trevo.table("vendas.pedidos").as("p")
+    .join(trevo.table("escolhidos").as("c"), "c.id = p.cliente_id")
+    .where("p.total > ?", 100)
+    .groupBy("c.nome")
+    .select("c.nome", "sum(p.total) as total");
+for (Step etapa : gasto.plan()) System.out.println(etapa); // o que ela faria, sem rodar
+ResultSet linhas = gasto.execute();
+```
+
 Sem arquivo, as opções são propriedades: `source.vendas` = `postgres://…`, `source.vendas.writable` = `true`, `cache_seconds` = `60`.
 
 Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu programa as linhas que já leu.
@@ -203,7 +241,8 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
 ## Bom saber
 
 - Cada tabela é lida na sua própria transação, então uma consulta entre bancos não vê todos no mesmo instante.
-- As tabelas e colunas são lidas ao abrir a conexão. Reconecte, ou chame `refresh`, para ver as novas.
+- As tabelas e colunas são lidas ao abrir a conexão. Reconecte, ou chame `refresh`, para ver as novas. Com
+  `tables_file = "/home/ana/.cache/tabelas.json"`, no começo do arquivo, elas ficam guardadas ali e a próxima conexão abre sem perguntar aos bancos.
 - O Trevo usa até 1 GB de memória. Um join que precisa de mais vai para o disco, o que é mais lento; mude o limite com
   `memory_limit_mb = 4096` no começo do `trevo.toml`.
 - Tipos sem equivalente (JSON, arrays, enums, intervalos…) chegam como texto.
@@ -222,6 +261,7 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
 
 ```sh
 cargo install --git https://github.com/Ferrugem-de-Minas/trevo
+trevo demo loja                        # um exemplo, na pasta loja
 trevo query trevo.toml "select * from vendas.pedidos limit 5"
 ```
 
@@ -231,7 +271,7 @@ trevo query trevo.toml "select * from vendas.pedidos limit 5"
 docker compose -f dev/docker-compose.yml up -d --wait
 sqlite3 dev/metas.sqlite < dev/fixtures/sqlite.sql
 TREVO_TEST_DATABASES=1 cargo test    # o motor
-jdbc/test.sh                         # monta o JAR e testa por JDBC
+jdbc/test.sh                         # monta o JAR e testa por JDBC, a janela e o SQuirreL
 ```
 
 | Onde | O quê |
@@ -242,6 +282,7 @@ jdbc/test.sh                         # monta o JAR e testa por JDBC
 | `src/interface/protocol.rs`, `jdbc/src/…/Wire.java` | os dois lados da conversa entre o motor e o driver |
 | `jdbc/src/` | o driver JDBC, sem dependências |
 | `jdbc/src/…/bridge/` | o processo Java que roda os drivers JDBC dos outros bancos e as suas funções |
+| `jdbc/squirrel/` | o plugin do SQuirreL SQL Client |
 
 O `tests/jdbc.rs` precisa dos drivers que o `dev/drivers.sh` baixa, e o `tests/servers.rs` precisa do `dev/servers.yml`. O
 [CI](.github/workflows/ci.yml) mostra as variáveis de cada um.

@@ -26,6 +26,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
+      - run: sudo apt-get update -q && sudo apt-get install -qy unixodbc odbc-postgresql libsqliteodbc
       - run: docker compose -f dev/docker-compose.yml up -d --wait
         env: { MONGO_TAG: "8" }
       - run: sqlite3 dev/metas.sqlite < dev/fixtures/sqlite.sql
@@ -38,6 +39,7 @@ jobs:
       - run: cargo test --locked
         env:
           TREVO_TEST_DATABASES: "1"
+          TREVO_TEST_ODBC: "1"
           TREVO_JAR: ${{ github.workspace }}/dist/bridge
           TREVO_TEST_DRIVERS: ${{ github.workspace }}/dist/drivers
 
@@ -49,6 +51,8 @@ jobs:
         include:
           - { databases: "oracle sqlserver", tests: "oracle sql_server" }
           - { databases: "db2 cassandra", tests: "db2 cassandra" }
+          - { databases: sybase, tests: sybase }
+          - { databases: splunk, tests: splunk }
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -57,6 +61,8 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
       - run: docker compose -f dev/servers.yml up -d --wait ${{ matrix.databases }}
+      - if: ${{ matrix.databases == 'sybase' }}
+        run: docker compose -f dev/servers.yml exec -T sybase bash -c '. /opt/sybase/SYBASE.sh && isql -Usa -PmyPassword -SMYSYBASE -i /sybase.sql'
       # Maven Central refuses the machines of GitHub when they ask too much.
       - uses: actions/cache@v4
         with: { path: dist/drivers, key: "drivers-${{ hashFiles('dev/drivers.sh') }}" }
@@ -68,6 +74,8 @@ jobs:
           TREVO_TEST_SERVERS: "1"
           TREVO_JAR: ${{ github.workspace }}/dist/bridge
           TREVO_TEST_DRIVERS: ${{ github.workspace }}/dist/drivers
+      - if: ${{ failure() }}
+        run: docker compose -f dev/servers.yml ps -a; docker compose -f dev/servers.yml logs --tail 60
 
   # Compiles the engine and, on each system, runs a query through a JAR made with it.
   engine:
@@ -135,7 +143,8 @@ jobs:
       - uses: actions/cache@v4
         with: { path: dist/drivers, key: "drivers-${{ hashFiles('dev/drivers.sh') }}" }
       - run: dev/drivers.sh dist/drivers all
-      - run: jdbc/test.sh
+      - run: sudo apt-get update -q && sudo apt-get install -qy xvfb
+      - run: xvfb-run -a jdbc/test.sh
       - uses: actions/upload-artifact@v4
         with: { name: jar, path: "dist/*.jar", if-no-files-found: error, retention-days: 7 }
 

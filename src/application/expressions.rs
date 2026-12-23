@@ -215,7 +215,7 @@ impl Translator<'_> {
     /// `price * quantity`, with whole and decimal numbers.
     pub fn arithmetic(&self, b: &BinaryExpr, result: ColType) -> Option<Operand> {
         let q = self.dialect;
-        if matches!(q, Unknown(_) | Sqlite | Ansi(Derby | Other) | Cassandra | Documents) {
+        if matches!(q, Unknown(_) | Access | Sqlite | Ansi(Derby | Other) | Cassandra | Documents) {
             return None;
         }
         let side = |e: &Arc<dyn PhysicalExpr>| match literal(e) {
@@ -244,7 +244,7 @@ impl Translator<'_> {
             Operator::Plus | Operator::Minus => l.digits.max(r.digits) + 1,
             Operator::Multiply => l.digits + r.digits,
             // By zero is an error for some and NULL for others.
-            Operator::Modulo if literal(b.right()).is_some_and(|v| v.to_string().trim_matches(['0', '.', '-']) != "") => {
+            Operator::Modulo if literal(b.right()).is_some_and(|v| !v.to_string().trim_matches(['0', '.', '-']).is_empty()) => {
                 l.digits.min(r.digits)
             }
             _ => return None,

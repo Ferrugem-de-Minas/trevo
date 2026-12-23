@@ -1,15 +1,19 @@
-Trevo now takes your own functions in Java, pieces of native SQL in the middle of a query, and results that go back.
+Trevo now has a window of its own, reads spreadsheets, text files and ODBC, and leaves much more of the work to each database.
 
 **New**
-- **Results that go back**: `previous`, `absolute`, `last` and the others, in statements created with `TYPE_SCROLL_INSENSITIVE`. The rows already read stay in the memory of your program.
-- **Functions in Java**, for one row or for a group, such as a median. They run outside the engine, so one that crashes doesn't take it down.
-- **`np('table', 'expression')`** uses an expression in the SQL of the database itself anywhere in a query.
-- **`EXPLAIN` estimates the rows and the cost of each step**, for every kind of database. Each one counts what it would send, for at most 5 seconds, or gives the statistics it keeps when the table is large. The tests compare the estimates with what really comes out. `explain_seconds` changes the limit.
-- **Db2 and Cassandra** are now tested. Cassandra is only read, except through `EXECUTE ON`, and receives only equalities.
+- **A window**: double-click the JAR to add databases, write queries, see the plan and export the result. It creates a sample to start with.
+- **Files as tables**: CSV and other delimited text, Excel (`xlsx`, `xlsm`, `xlsb`, `xls`) and OpenDocument.
+- **ODBC**: any database with a driver installed in the system. Tested with PostgreSQL and SQLite.
+- **Functions and arithmetic run in the database** when they give the same there. A function that only the database has, such as `to_char`, runs in it, and yours can have the SQL of each database.
+- **Queries built in Java** with `table`, `join`, `where`, `groupBy`…, and **`putTable`**, which joins the rows of any ResultSet with your databases.
+- **The plan and the progress of a query** as Java objects.
+- **`run_at_source` for one statement**, a configuration read from an `https://` address, and `tables_file`, which keeps the tables so that connections open faster.
+- **SQuirreL SQL Client**: the same JAR, in the folder `plugins`, is also the plugin.
+- **Sybase ASE, Access and a real Splunk** are now in the tests.
 
 **Fixed**
-- A large join could fail with "resources exhausted" when an aggregation needed the last bytes of the memory.
-- A cancelled query through JDBC could go on running in the database until its first row.
-- `isBeforeFirst` was true for the empty lists of tables and columns.
+- Some forms of `position` and `trim` gave a wrong result without an error. **If you use them, update.**
+- More SQL from other databases that was refused now runs.
+- When the engine stops, the error says why.
 
 The [README](https://github.com/Ferrugem-de-Minas/trevo#readme) explains each part.

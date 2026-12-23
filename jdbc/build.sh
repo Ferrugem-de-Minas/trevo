@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds dist/trevo-jdbc-VERSION.jar with the engines found in dist/native/PLATFORM/.
-# Without any, compiles one for this computer. Needs a JDK 11 or newer and Python 3.
+# Without any, compiles one for this computer. Needs a JDK 17 or newer, Python 3 and curl.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -15,6 +15,12 @@ rm -rf dist/classes
 mkdir -p dist/classes
 find jdbc/src -name '*.java' > dist/sources.txt
 javac --release 11 -Xlint:all -Werror -encoding UTF-8 -d dist/classes @dist/sources.txt
+# The plugin of SQuirreL, which is the only part that needs Java 17.
+jdbc/squirrel.sh dist/squirrel
+# Java separates a classpath with ; on Windows.
+case $(uname -s) in MINGW* | MSYS* | CYGWIN*) sep=";" ;; *) sep=":" ;; esac
+javac --release 17 -encoding UTF-8 -cp "dist/classes${sep}dist/squirrel/squirrel-sql.jar${sep}dist/squirrel/lib/*" -d dist/classes \
+  jdbc/squirrel/io/github/ferrugemdeminas/trevo/SquirrelPlugin.java
 cp -r jdbc/resources/. dist/classes/
 mkdir -p dist/classes/META-INF
 cp LICENSE NOTICE dist/classes/META-INF/

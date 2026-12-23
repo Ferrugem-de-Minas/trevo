@@ -46,6 +46,8 @@ pub fn mapping(dialect: Dialect, native: &str, code: i32, size: i32, scale: i32)
         -5 => same(ColType::Int64),
         7 => opaque(ColType::Float32),
         6 | 8 | 100 | 101 => Mapping { key: None, ..same(ColType::Float64) },
+        // Money: the driver says 8 digits for a table that it has just created, and 100 when it reads the file again.
+        2 | 3 if dialect == Dialect::Access && scale == 4 && (size == 8 || size > 76) => same(ColType::Decimal(19, 4)),
         2 | 3 if (1..=76).contains(&size) && (0..=size).contains(&scale) => same(ColType::Decimal(size as u8, scale as i8)),
         // Without a declared size, as NUMBER in Oracle, Trevo rounds.
         2 | 3 if dialect == Dialect::Oracle => Mapping::new(WIDE_DECIMAL, X, Filter::Expr(format!("round({X}, 20)")), None),

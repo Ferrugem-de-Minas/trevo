@@ -14,7 +14,7 @@ pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<
         (ScalarValue::Dictionary(_, v), _) => comparable(v, ty, dialect),
         (ScalarValue::Boolean(Some(v)), ColType::Bool) => match dialect {
             Sqlite | SqlServer => Some((*v as i32).to_string()),
-            Oracle | Unknown(_) | Documents => None,
+            Oracle | Unknown(_) | Access | Documents => None,
             _ => Some(v.to_string()),
         },
         (ScalarValue::Int16(Some(v)), ColType::Int16) => Some(v.to_string()),
@@ -23,6 +23,8 @@ pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<
         // 0 and -0 are different for Arrow and equal for databases.
         (ScalarValue::Float64(Some(v)), ColType::Float64) if v.is_finite() && *v != 0.0 => Some(match dialect {
             Postgres => format!("'{v:e}'::float8"),
+            // It reads the exponent as a name.
+            Access => v.to_string(),
             _ => format!("{v:e}"),
         }),
         (ScalarValue::Decimal128(Some(v), _, s), ColType::Decimal(_, cs)) if *s == cs => {
@@ -37,7 +39,7 @@ pub fn comparable(value: &ScalarValue, ty: ColType, dialect: Dialect) -> Option<
         (ScalarValue::Utf8(Some(v)) | ScalarValue::Utf8View(Some(v)) | ScalarValue::LargeUtf8(Some(v)), ColType::Text) => {
             // For Oracle '' is NULL, and some databases stop at a NUL.
             // And some, among the unknown ones, give a meaning to the backslash.
-            let odd = v.contains('\0') || (matches!(dialect, Unknown(_)) && v.contains('\\'));
+            let odd = v.contains('\0') || (matches!(dialect, Unknown(_) | Access) && v.contains('\\'));
             (!(odd || dialect == Oracle && v.is_empty())).then(|| dialect.string(v))
         }
         _ => None,
@@ -55,11 +57,11 @@ pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, 
     Ok(match (value, ty) {
         (Value::Null, _) => "NULL".into(),
         (Value::Int(v), ColType::Bool) => match dialect {
-            Postgres | Clickhouse | Ansi(_) | Unknown(_) => (*v != 0).to_string(),
+            Postgres | Clickhouse | Ansi(_) | Unknown(_) | Access => (*v != 0).to_string(),
             _ => v.to_string(),
         },
         (Value::Int(v), ColType::Date) => date(*v, dialect).ok_or_else(range)?,
-        (Value::Int(v), ColType::Time) if matches!(dialect, Ansi(_) | Unknown(_)) && v % 1_000_000 == 0 => {
+        (Value::Int(v), ColType::Time) if matches!(dialect, Ansi(_) | Unknown(_) | Access) && v % 1_000_000 == 0 => {
             format!("{{t '{}'}}", &time_text(*v)[..8])
         }
         (Value::Int(v), ColType::Time) => format!("'{}'", time_text(*v)),
@@ -67,6 +69,7 @@ pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, 
         (Value::Int(v), _) => v.to_string(),
         (Value::Float(v), _) if v.is_finite() => match dialect {
             Postgres => format!("'{v:e}'"),
+            Access => v.to_string(),
             _ => format!("{v:e}"),
         },
         (Value::Float(v), _) => match dialect {
@@ -79,7 +82,7 @@ pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, 
         (Value::Text(v), _) if v.contains('\0') && dialect == Postgres => {
             return Err("PostgreSQL can't store a text with the character NUL".into())
         }
-        (Value::Text(v), _) if v.contains('\\') && matches!(dialect, Unknown(_)) => {
+        (Value::Text(v), _) if v.contains('\\') && matches!(dialect, Unknown(_) | Access) => {
             return Err("Trevo doesn't know how this database writes a text with a backslash".into())
         }
         (Value::Text(v), _) => dialect.string(v),
@@ -112,7 +115,7 @@ fn date(days: i64, dialect: Dialect) -> Option<String> {
         Sqlite => Some(format!("'{text}'")),
         Documents => None,
         // The JDBC driver turns this into what its database takes.
-        Ansi(_) | Unknown(_) => Some(format!("{{d '{text}'}}")),
+        Ansi(_) | Unknown(_) | Access => Some(format!("{{d '{text}'}}")),
         _ => Some(format!("DATE '{text}'")),
     }
 }
@@ -125,9 +128,9 @@ fn timestamp(micros: i64, ty: ColType, dialect: Dialect) -> Option<String> {
         SqlServer if ty == ColType::Timestamp => Some(format!("CAST('{text}' AS datetime2(6))")),
         Sqlite => Some(format!("'{text}'")),
         Postgres | Mysql => Some(format!("TIMESTAMP '{text}'")),
-        Ansi(_) | Unknown(_) if ty == ColType::Timestamp => Some(format!("{{ts '{text}'}}")),
+        Ansi(_) | Unknown(_) | Access if ty == ColType::Timestamp => Some(format!("{{ts '{text}'}}")),
         Oracle if ty == ColType::Timestamp => Some(format!("TIMESTAMP '{text}'")),
-        Oracle | Ansi(_) | Unknown(_) => Some(format!("TIMESTAMP '{text}+00:00'")),
+        Oracle | Ansi(_) | Unknown(_) | Access => Some(format!("TIMESTAMP '{text}+00:00'")),
         SqlServer => Some(format!("CAST('{text}+00:00' AS datetimeoffset(6))")),
         _ => None,
     }

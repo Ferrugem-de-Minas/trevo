@@ -1,4 +1,4 @@
-//! Oracle, SQL Server, Db2 and Cassandra, of dev/servers.yml. Only with TREVO_TEST_SERVERS, besides
+//! Oracle, SQL Server, Db2, Cassandra, Sybase and Splunk, of dev/servers.yml. Only with TREVO_TEST_SERVERS, besides
 //! what tests/jdbc.rs needs: `dev/drivers.sh DIR all` downloads the drivers.
 
 mod common;
@@ -83,6 +83,11 @@ fn source(name: &str) -> Option<String> {
             "{{ url = 'jdbc:cassandra://127.0.0.1:56942/system?localdatacenter=datacenter1&requesttimeout=30000', driver = '{}', writable = true, include = ['trevo.*'] }}",
             jar("cassandra-jdbc")
         ),
+        "sybase" => format!(
+            "{{ url = 'jdbc:jtds:sybase://127.0.0.1:56050/testdb', driver = '{}', user = 'sa', password = 'myPassword', writable = true, include = ['dbo.*'] }}",
+            jar("jtds")
+        ),
+        "splunk" => "{ url = 'splunk://admin:Trevo-2026@127.0.0.1:56089/?verify=false', include = ['main'] }".into(),
         _ => format!(
             "{{ url = 'jdbc:sqlserver://127.0.0.1:56433;encrypt=false', driver = '{}', user = 'sa', password = 'Trevo-2026', writable = true, include = ['dbo.*'] }}",
             jar("mssql")
@@ -272,4 +277,87 @@ async fn db2_remembers() {
         "insert into muitos with n(id) as (values 1 union all select id + 1 from n where id < 20000) select id, mod(id, 50) from n",
         "call sysproc.admin_cmd('runstats on table db2inst1.muitos with distribution on all columns')",
     ]).await;
+}
+
+/// Its tables come from dev/fixtures/sybase.sql, because it refuses CREATE TABLE inside a transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn sybase() {
+    let Some(source) = source("sybase") else { return };
+    let toml = format!("[sources]\nsybase = {source}");
+    let connector = Arc::new(Connector::default());
+    let e = Engine::open(&Config::from_toml(&toml).unwrap(), connector.clone()).await.unwrap();
+    assert!(e.members.all()[0].tables.is_ok(), "{:?}", e.members.all()[0].tables);
+    let apart = Config::from_toml(&format!("run_at_source = false\n{toml}")).unwrap();
+    let apart = Engine::open(&apart, connector).await.unwrap();
+    let t = "sybase.tipos";
+    assert_eq!(
+        rows(&e, &format!("select id, i2, i8, f8, n, d, ts, vc, txt from {t} where id < 3 order by id")).await,
+        [
+            "1|7|9007199254740993|0.1|12.34|2026-02-28|2026-02-28T13:14:15.123456|Acao d'agua \\ 100%|texto",
+            "2|-7|-1|-1.5|-0.05|1900-01-01|1969-12-31T23:59:59.999999|ABC|x",
+        ]
+    );
+    let filters = common::filters_agree(&e, &apart, &[t]).await;
+    let queries = common::sources_agree(&e, &apart, &[t]).await;
+    assert!(filters > 100 && queries > 100, "only {filters} and {queries}");
+    for column in ["vc", "txt"] {
+        common::texts_agree(&e, t, column, "id").await;
+    }
+    run(&e, "delete from sybase.notas", vec![]).await.unwrap();
+    run(&e, "insert into sybase.notas values (1, 'um'), (2, 'dois')", vec![]).await.unwrap();
+    assert!(run(&e, "insert into sybase.notas values (3, 'x'), (1, 'y')", vec![]).await.is_err());
+    run(&e, "update sybase.notas set nome = 'tres' where id = 2", vec![]).await.unwrap();
+    assert_eq!(rows(&e, "select * from sybase.notas order by id").await, ["1|um", "2|tres"]);
+    let native = "select a from remote('sybase', 'select id + 1 as a from tipos') where a > 3 order by a";
+    assert_eq!(rows(&e, native).await, ["4", "5"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn splunk() {
+    let Some(source) = source("splunk") else { return };
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+    // A new name each time, because what Splunk indexes stays there.
+    let run = format!("r{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let events: String = (0..300)
+        .map(|i| {
+            let minute = i / 60;
+            let status = ["200", "404", "OK"][i % 3];
+            format!("2026-02-28T13:{minute:02}:{:02}.000Z corrida={run} n={i} status={status} uri=\"/a b/{i}\"\n", i % 60)
+        })
+        .collect();
+    let url = "https://127.0.0.1:56089/services/receivers/simple?index=main&sourcetype=trevo&source=trevo";
+    // One request per event: this receiver doesn't break lines by itself for an unknown sourcetype.
+    let sending = events.lines().map(|line| http.post(url).basic_auth("admin", Some("Trevo-2026")).body(line.to_string()).send());
+    for answer in futures::future::join_all(sending).await {
+        assert!(answer.unwrap().status().is_success());
+    }
+    let toml = format!("[sources]\nlogs = {source}");
+    let config = Config::from_toml(&toml).unwrap();
+    let e = Engine::open(&config, Arc::new(Connector::default())).await.unwrap();
+    let all = format!("select count(*) from logs.main where corrida = '{run}'");
+    let mut found = vec![];
+    for _ in 0..60 {
+        // The columns come from the events, so the first ones have to be there.
+        let _ = e.refresh("logs").await;
+        found = common::run(&e, &all, vec![]).await.map(|b| common::text(&b)).unwrap_or_default();
+        if found == ["300"] {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert_eq!(found, ["300"]);
+    let of =
+        |rest: &str| format!("select n, status, uri from logs.main where corrida = '{run}' and {rest} order by cast(n as int)");
+    assert_eq!(rows(&e, &of("uri = '/a b/7'")).await, ["7|404|/a b/7"]);
+    // Splunk ignores case, and Trevo doesn't.
+    assert_eq!(rows(&e, &of("status = 'ok' limit 1")).await.len(), 0);
+    let some = of("_time >= timestamp '2026-02-28 13:02:00' and _time < timestamp '2026-02-28 13:02:03'");
+    assert_eq!(rows(&e, &some).await, ["120|200|/a b/120", "121|404|/a b/121", "122|OK|/a b/122"]);
+    let grouped = format!("select status, count(*) from logs.main where corrida = '{run}' group by status order by 1");
+    assert_eq!(rows(&e, &grouped).await, ["200|100", "404|100", "OK|100"]);
+    let native = format!("select total from remote('logs', 'search index=main corrida={run} | stats count as total')");
+    assert_eq!(rows(&e, &native).await, ["300"]);
+    assert!(error(&e, "select * from remote('logs', 'search index=main | naoexiste')").await.starts_with("source logs: "));
 }

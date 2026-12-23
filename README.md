@@ -2,8 +2,8 @@
 
 **English** | [Português](README.pt-BR.md)
 
-One SQL query across several databases: PostgreSQL, MySQL/MariaDB, ClickHouse, SQLite, MongoDB, Splunk, ServiceNow and any
-other that has a JDBC driver, such as Oracle and SQL Server.
+One SQL query across several databases: PostgreSQL, MySQL/MariaDB, ClickHouse, SQLite, MongoDB, Splunk, ServiceNow,
+spreadsheets, text files and any other that has a JDBC or ODBC driver, such as Oracle and SQL Server.
 Trevo is a JDBC driver, so it works in DBeaver and in other programs that accept JDBC drivers. The engine is written in Rust.
 
 ```sql
@@ -19,6 +19,12 @@ A *trevo* is a cloverleaf: the place where roads cross.
 
 > **Trevo only reads until you say otherwise.** A database accepts INSERT, UPDATE and DELETE only with `writable = true`.
 > It is also new: check important numbers against the source before you rely on them.
+
+## Try it now
+
+Double-click `trevo-jdbc-….jar` from the [latest release](https://github.com/Ferrugem-de-Minas/trevo/releases/latest), or run
+`java -jar trevo-jdbc-….jar`. A window opens where you add databases, write queries, see their plan and export the result. It
+can also create a sample with three small sources, so you need no database to start. Java 11 or newer is enough.
 
 ## Use it in DBeaver
 
@@ -45,8 +51,11 @@ A *trevo* is a cloverleaf: the place where roads cross.
 
 `trevo init trevo.toml` writes the file for you: it asks about each database, tries to connect and saves the password encrypted.
 
+In **SQuirreL SQL Client** (5.2, with Java 17), copy the JAR to its `plugins` folder with the name `trevo.jar` and restart it. The driver
+appears in the list, and the window of Trevo in the menu of the plugins.
+
 From Java, `DriverManager.getConnection("jdbc:trevo:/path/to/trevo.toml")` is enough. Without a file, use `jdbc:trevo:`
-with one property per database, such as `source.sales` = `postgres://…`.
+with one property per database, such as `source.sales` = `postgres://…`. The file can also be at an address: `jdbc:trevo:https://…/trevo.toml`.
 
 ## Names
 
@@ -61,7 +70,7 @@ The SQL is the one of [DataFusion](https://datafusion.apache.org/user-guide/sql/
 Trevo sends to each database what it can and does the rest itself:
 
 - **Only the columns** the query uses.
-- **Filters** on numbers, dates and booleans, and equality on text. Trevo filters again, so a different collation in the
+- **Filters** on numbers, dates, booleans and text, with the functions and the arithmetic that give the same there. Trevo filters again, so a different collation in the
   database doesn't change the result.
 - **The keys of a join.** It reads the smaller table first and asks the other database only for the matching keys, up to 5,000.
 
@@ -73,6 +82,8 @@ running the query, how many rows come out of each step and how many Trevo handle
 send, for at most 5 seconds; for tables beyond 5 million rows, Trevo uses the statistics that the database keeps. `explain_seconds = 0`, at the
 top of the file, turns the counting off. A condition that only Trevo can check, such as a `like '%x%'`, is still a guess. `run_at_source = false`, at the top of `trevo.toml`, takes
 the joins and aggregations off the databases.
+
+To change that for some statements only, use `set run_at_source = false`, or `setRunAtSource(false)` in a statement of Java.
 
 To write a query in the SQL of the database itself, use `remote()`. Its result can be joined like any table:
 
@@ -131,7 +142,13 @@ logs    = "splunk://ana:${LOGS_PASSWORD}@splunk.example.com:8089/?earliest=-7d"
 tickets = "servicenow://ana:${TICKETS_PASSWORD}@acme.service-now.com/?tables=incident,problem"
 ```
 
-- **JDBC**: the driver runs in a Java process of its own. The tests cover Oracle, SQL Server, Db2, Cassandra, H2, HSQLDB and Derby. Other
+- **Files**: `file:/home/ana/goals.csv`, a spreadsheet (`xlsx`, `xlsm`, `xlsb`, `xls`, `ods`), whose sheets are the tables, or a folder. They are only read.
+  An empty cell is NULL. Options: `header=false`, `delimiter=;`, `encoding=windows-1252`, `decimal=comma` and `types=text`, which reads everything as text.
+- **ODBC**: `odbc:Driver={PostgreSQL Unicode};Server=db.example.com;Database=sales`, or `odbc:DSN=sales`. The driver has to be installed in the system.
+  The tests cover PostgreSQL and SQLite.
+- **Access**: use [UCanAccess](https://github.com/spannm/ucanaccess), the JAR that ends in `-uber.jar`, with `jdbc:ucanaccess:///home/ana/shop.accdb`.
+- **Sybase ASE**: use [jTDS](https://jtds.sourceforge.net), with `jdbc:jtds:sybase://host:5000/database`.
+- **JDBC**: the driver runs in a Java process of its own. The tests cover Oracle, SQL Server, Db2, Sybase, Access, Cassandra, H2, HSQLDB and Derby. Other
   databases receive only the simplest SQL, and Trevo does the rest.
 - **Cassandra**: use the [JDBC wrapper](https://github.com/ing-bank/cassandra-jdbc-wrapper/releases) whose name ends in `-bundle.jar`.
   Cassandra receives only equalities, and Trevo does the rest, so other conditions read the whole table. Change it with `execute on`.
@@ -141,7 +158,7 @@ tickets = "servicenow://ana:${TICKETS_PASSWORD}@acme.service-now.com/?tables=inc
 - **Splunk**: each index is a table, with the fields of its latest events. Conditions on `_time` become the interval of
   the search. `remote()` takes a search in SPL. `verify=false` accepts a certificate that the server made itself.
 - **ServiceNow**: without `tables=`, only the most common ones appear. `remote()` takes `incident?active=true^priority=1`.
-- Splunk and ServiceNow were tested against servers that imitate them, not against real ones. If something doesn't work,
+- ServiceNow was tested against a server that imitates it, not against a real one. If something doesn't work,
   [open an issue](https://github.com/Ferrugem-de-Minas/trevo/issues).
 
 ## Configuration
@@ -158,13 +175,21 @@ A password can be encrypted with `trevo encrypt`, which prints a text that start
 `~/.config/trevo/key` (`%APPDATA%\trevo\key` on Windows), or comes from a phrase in `TREVO_KEY`, which is how the same file
 works on another computer. This protects a file that leaks, not a computer that was broken into.
 
-Functions of other databases also work, such as `year`, `dateadd`, `iif`, `ifnull`, `len`, `charindex` and `group_concat`. To find the same
+Functions of other databases also work, such as `year`, `dateadd`, `iif`, `ifnull`, `len`, `charindex` and `group_concat`. One that
+only the database has, such as `to_char` or `soundex`, runs there. To find the same
 person with two spellings, there are `match_text(a, b)`, `match_number(a, b, tolerance)`, `match_date(a, b, seconds)` and `similarity(a, b)`. You
 can write your own in SQL:
 
 ```toml
 [functions]
 margin = "($1 - $2) / $1"
+```
+
+A function can have the SQL of each kind of database, or of one source, and an optional `sql` for everywhere else:
+
+```toml
+[functions]
+code = { sql = "lpad($1, 8, '0')", at = { postgres = "to_char($1, 'FM00000000')", crm = "lpad($1, 8, '0')" } }
 ```
 
 Or in Java, for one row (`RowFunction`) or for a group (`AggregateFunction`), compiled with the JAR of Trevo in the classpath:
@@ -196,6 +221,19 @@ try (var connection = source.getConnection()) {
 }
 ```
 
+A query can also be built in Java, one step at a time, and joined with what your program already has:
+
+```java
+trevo.putTable("chosen", anyResultSet);                  // the rows of any other driver, only in this connection
+var spent = trevo.table("sales.orders").as("o")
+    .join(trevo.table("chosen").as("c"), "c.id = o.customer_id")
+    .where("o.total > ?", 100)
+    .groupBy("c.name")
+    .select("c.name", "sum(o.total) as total");
+for (Step step : spent.plan()) System.out.println(step); // what it would do, without running it
+ResultSet rows = spent.execute();
+```
+
 Without a file, the options are properties: `source.sales` = `postgres://…`, `source.sales.writable` = `true`, `cache_seconds` = `60`.
 
 A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read in the memory of your program.
@@ -203,7 +241,8 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 ## Good to know
 
 - Each table is read in its own transaction, so a query across databases doesn't see all of them at the same instant.
-- Tables and columns are read when the connection opens. Reconnect, or call `refresh`, to see new ones.
+- Tables and columns are read when the connection opens. Reconnect, or call `refresh`, to see new ones. With
+  `tables_file = "/home/ana/.cache/tables.json"`, at the top of the file, they are kept there and the next connection opens without asking the databases.
 - Trevo uses up to 1 GB of memory. A join that needs more goes to the disk, which is slower; change the limit with
   `memory_limit_mb = 4096` at the top of `trevo.toml`.
 - Types without an equivalent (JSON, arrays, enums, intervals…) arrive as text.
@@ -222,6 +261,7 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 
 ```sh
 cargo install --git https://github.com/Ferrugem-de-Minas/trevo
+trevo demo shop                        # a sample, in the folder shop
 trevo query trevo.toml "select * from sales.orders limit 5"
 ```
 
@@ -231,7 +271,7 @@ trevo query trevo.toml "select * from sales.orders limit 5"
 docker compose -f dev/docker-compose.yml up -d --wait
 sqlite3 dev/metas.sqlite < dev/fixtures/sqlite.sql
 TREVO_TEST_DATABASES=1 cargo test    # the engine
-jdbc/test.sh                         # builds the JAR and tests it through JDBC
+jdbc/test.sh                         # builds the JAR and tests it through JDBC, the window and SQuirreL
 ```
 
 | Where | What |
@@ -242,6 +282,7 @@ jdbc/test.sh                         # builds the JAR and tests it through JDBC
 | `src/interface/protocol.rs`, `jdbc/src/…/Wire.java` | the two sides of the conversation between the engine and the driver |
 | `jdbc/src/` | the JDBC driver, with no dependencies |
 | `jdbc/src/…/bridge/` | the Java process that runs the JDBC drivers of other databases and your functions |
+| `jdbc/squirrel/` | the plugin of SQuirreL SQL Client |
 
 `tests/jdbc.rs` needs the drivers that `dev/drivers.sh` downloads, and `tests/servers.rs` needs `dev/servers.yml`. The
 [CI](.github/workflows/ci.yml) shows the variables of each.

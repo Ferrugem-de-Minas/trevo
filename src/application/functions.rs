@@ -297,7 +297,7 @@ fn strftime(format: &str) -> Option<String> {
             let (name, part) = PARTS.iter().find(|(p, _)| rest.get(..p.len()).is_some_and(|r| r.eq_ignore_ascii_case(p)))?;
             let written = &rest[..name.len()];
             let named = matches!(*name, "MON" | "DY");
-            if named && written[1..].bytes().any(|b| b.is_ascii_uppercase()) || named && !first.is_ascii_uppercase() {
+            if named && (written[1..].bytes().any(|b| b.is_ascii_uppercase()) || !first.is_ascii_uppercase()) {
                 return None;
             }
             // What follows must not be the rest of another word, as in MONTH.

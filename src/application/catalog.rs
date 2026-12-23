@@ -43,7 +43,13 @@ pub struct Member {
 
 impl Member {
     pub fn default_schema(&self) -> String {
-        self.source.as_ref().map(|s| s.default_schema()).unwrap_or_default()
+        let said = self.source.as_ref().map_or(String::new(), |s| s.default_schema());
+        // Some drivers name one although their tables are in none, which here is called main.
+        let mut schemas = self.tables.iter().flatten().map(|t| t.schema.as_str()).peekable();
+        match schemas.peek().is_some() && schemas.all(|s| s == "main") {
+            true => "main".into(),
+            false => said,
+        }
     }
 }
 

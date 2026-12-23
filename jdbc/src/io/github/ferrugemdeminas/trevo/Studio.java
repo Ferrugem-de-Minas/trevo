@@ -90,6 +90,7 @@ final class Studio extends JFrame {
     private transient List<Step> plan = List.of();
     private String planned = "";
     private int working;
+    private transient java.util.function.Consumer<File> opened = f -> {};
 
     Studio() {
         super(TITLE);
@@ -239,6 +240,11 @@ final class Studio extends JFrame {
         status.setText("It didn't work.");
     }
 
+    /** Who wants to know about each configuration that opens. */
+    void whenOpen(java.util.function.Consumer<File> listener) {
+        opened = listener;
+    }
+
     boolean busy() {
         return working > 0;
     }
@@ -333,6 +339,7 @@ final class Studio extends JFrame {
             disconnect();
             connection = found.getKey();
             show(found.getValue().getKey());
+            opened.accept(file);
             List<String> warnings = found.getValue().getValue();
             status.setText(warnings.isEmpty() ? "Connected." : warnings.size() + " of the databases can't be reached: see Messages.");
             messages.setText(String.join("\n", warnings));

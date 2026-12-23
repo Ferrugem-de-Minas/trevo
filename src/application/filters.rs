@@ -254,7 +254,8 @@ impl Translator<'_> {
             ("abs", [arg]) => {
                 let inner = self.operand(arg)?;
                 let number = matches!(inner.ty, ColType::Int32 | ColType::Int64 | ColType::Decimal(..));
-                (number && !matches!(self.dialect, Unknown(_))).then(|| Operand { sql: format!("abs({})", inner.sql), ..inner })
+                (number && !matches!(self.dialect, Unknown(_) | Access))
+                    .then(|| Operand { sql: format!("abs({})", inner.sql), ..inner })
             }
             ("character_length" | "length" | "char_length", [arg]) => {
                 let plain =
