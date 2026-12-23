@@ -12,6 +12,7 @@ Trevo now has a window of its own, reads spreadsheets, text files and ODBC, and 
 - **Sybase ASE, Access and a real Splunk** are now in the tests.
 
 **Fixed**
+- With a real Splunk, the fields of the events were missing and a query that asked for `_time` failed.
 - Some forms of `position` and `trim` gave a wrong result without an error. **If you use them, update.**
 - More SQL from other databases that was refused now runs.
 - When the engine stops, the error says why.

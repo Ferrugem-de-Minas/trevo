@@ -15,6 +15,22 @@ use crate::domain::json;
 
 const SAMPLE: usize = 200;
 
+/// Splunk writes _time for people, in the time zone of the user and with its short name, which says
+/// little: there are several CST. Any other field comes as it is, so this one has the seconds.
+const MOMENT: &str = "trevo_time";
+
+/// `1772284455.123456` in microseconds.
+fn moment(text: &str) -> Option<i64> {
+    let (seconds, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if !digits(fraction) || seconds.is_empty() || !digits(seconds.trim_start_matches('-')) {
+        return None;
+    }
+    let micros: i64 = format!("{fraction:0<6}")[..6].parse().ok()?;
+    let whole = seconds.parse::<i64>().ok()?.checked_mul(1_000_000)?;
+    Some(if seconds.starts_with('-') { whole - micros } else { whole + micros })
+}
+
 /// splunk://user:password@host:8089, or splunk://:token@host:8089. Options:
 /// earliest and latest (as in -7d), and verify=false for a certificate of its own.
 pub struct Splunk(Site);
@@ -221,7 +237,11 @@ impl Source for Splunk {
         if let Some(limit) = scan.limit {
             spl.push_str(&format!(" | head {limit}"));
         }
-        let names: Vec<_> = scan.columns.iter().map(|c| quoted(&c.name)).collect();
+        let name = |c: &Column| quoted(if c.name == "_time" { MOMENT } else { &c.name });
+        let names: Vec<_> = scan.columns.iter().map(name).collect();
+        if scan.columns.iter().any(|c| c.name == "_time") {
+            spl.push_str(&format!(" | eval {MOMENT}=coalesce(strftime(_time, \"%s.%6N\"), _time)"));
+        }
         // `table` gives only these, and `fields` would bring _raw along.
         spl.push_str(&format!(" | table {}", if names.is_empty() { "_time".into() } else { names.join(", ") }));
         spl
@@ -234,6 +254,12 @@ impl Source for Splunk {
             let ready = (|| {
                 let row = columns.iter().map(|c| match counting {
                     true => Ok(crate::domain::values::Value::Int(1)),
+                    false if c.name == "_time" => match event[MOMENT].as_str().and_then(moment) {
+                        Some(micros) => Ok(crate::domain::values::Value::Int(micros)),
+                        None => {
+                            json::cell(event.get(MOMENT).or(event.get("_time")), c.ty()).map_err(|e| format!("column _time: {e}"))
+                        }
+                    },
                     false => json::cell(event.get(&c.name), c.ty()).map_err(|e| format!("column {}: {e}", c.name)),
                 });
                 batch.push(&row.collect::<Result<Vec<_>, _>>()?)?;
@@ -256,5 +282,20 @@ impl Source for Splunk {
             let _ = out.send(Ok(batch.finish()?)).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moment;
+
+    #[test]
+    fn moments() {
+        assert_eq!(moment("1772284455.123456"), Some(1_772_284_455_123_456));
+        assert_eq!(moment("1772284455"), Some(1_772_284_455_000_000));
+        assert_eq!(moment("-1.250000"), Some(-1_250_000));
+        for other in ["", "-", "2026-02-28 13:14:15.000 GMT", "1.x"] {
+            assert_eq!(moment(other), None, "{other}");
+        }
     }
 }

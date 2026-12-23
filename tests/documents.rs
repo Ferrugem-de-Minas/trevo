@@ -121,8 +121,8 @@ async fn splunk() {
             "{\"preview\":false,\"result\":{\"a\":\"1\"}}\n{\"messages\":[{\"type\":\"FATAL\",\"text\":\"Unknown search command\"}]}"
         } else {
             "{\"preview\":true,\"result\":{\"_time\":\"2020-01-01T00:00:00.000-03:00\",\"status\":\"previa\"}}\n\
-             {\"preview\":false,\"offset\":0,\"result\":{\"_time\":\"2026-02-28T10:14:15.123-03:00\",\"status\":\"200\",\"uri\":\"/a\"}}\n\
-             {\"preview\":false,\"offset\":1,\"result\":{\"_time\":\"2026-02-28T10:14:16.000-03:00\",\"status\":\"404\",\"uri\":[\"/b\",\"/c\"]}}\n\n\
+             {\"preview\":false,\"offset\":0,\"result\":{\"trevo_time\":\"1772284455.123000\",\"status\":\"200\",\"uri\":\"/a\"}}\n\
+             {\"preview\":false,\"offset\":1,\"result\":{\"trevo_time\":\"1772284456.000000\",\"status\":\"404\",\"uri\":[\"/b\",\"/c\"]}}\n\n\
              {\"preview\":false,\"offset\":2,\"lastrow\":true,\"result\":{\"_time\":\"2026-02-28T10:14:17.000-03:00\",\"status\":\"OK\"}}"
         };
         (String::new(), body.into())
@@ -144,7 +144,7 @@ async fn splunk() {
         "status=\"200\"",
         "earliest=1772284455",
         "latest=1772287201",
-        "| table \"_time\", \"status\", \"uri\"",
+        "| table \"trevo_time\", \"status\", \"uri\"",
     ] {
         assert!(sent.contains(part), "{part} in {sent}");
     }
