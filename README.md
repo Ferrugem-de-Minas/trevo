@@ -249,6 +249,7 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 - An average or a division of `numeric` has 4 more decimal places than the values, rounded. `cast(2.7 as int)` gives 2; for 3, use `round`.
 - `numeric` without a declared precision is rounded to 20 decimal places. ClickHouse's `DateTime64` keeps microseconds.
 - MySQL's date `0000-00-00` arrives as NULL. ClickHouse keeps dates from 1900 to 2299 (its `Date` and `DateTime`, fewer), and writing another one is an error.
+- Oracle keeps an empty text, and empty bytes, as NULL.
 - A date plus whole days or months is a date, and plus some hours, a timestamp.
 - SQLite dates are the text stored in the file, and its decimals are floating point. A value that doesn't match the type of
   its column is an error, not a zero.

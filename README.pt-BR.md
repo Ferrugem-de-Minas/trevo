@@ -249,6 +249,7 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
 - A média e a divisão de `numeric` têm 4 casas decimais a mais que os valores, com arredondamento. `cast(2.7 as int)` dá 2; para dar 3, use `round`.
 - `numeric` sem precisão declarada é arredondado para 20 casas decimais. O `DateTime64` do ClickHouse mantém microssegundos.
 - A data `0000-00-00` do MySQL chega como NULL. O ClickHouse guarda datas de 1900 a 2299 (os tipos `Date` e `DateTime`, menos), e gravar outra é um erro.
+- O Oracle guarda um texto vazio, e bytes vazios, como NULL.
 - Uma data mais dias ou meses inteiros é uma data, e mais algumas horas, um timestamp.
 - As datas do SQLite são o texto gravado no arquivo, e os decimais são ponto flutuante. Um valor que não combina com o tipo
   da coluna é um erro, não um zero.

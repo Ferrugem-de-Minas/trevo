@@ -228,6 +228,16 @@ impl Judge {
     pub async fn put(&self, shape: &Shape, table: &str, rows: &[Vec<Cell>]) {
         let name = format!("{}.{table}", shape.name);
         let mut all = vec![format!("create schema if not exists {}", shape.name), shape.create(&name, true)];
+        if shape.name == "ora" {
+            // Oracle keeps an empty text, and empty bytes, as NULL.
+            all.push(format!(
+                "create or replace function {0}.empty() returns trigger language plpgsql as $$ begin \
+                 new.txt := nullif(new.txt, ''); new.gid := nullif(new.gid, ''); new.bin := nullif(new.bin, ''); \
+                 return new; end $$; \
+                 create trigger empty before insert or update on {name} for each row execute function {0}.empty()",
+                shape.name
+            ));
+        }
         all.extend(inserts("copy", &name, rows));
         all.push(format!("analyze {name}"));
         for sql in all {
