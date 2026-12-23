@@ -49,6 +49,11 @@ pub fn mapping(dialect: Dialect, native: &str, code: i32, size: i32, scale: i32)
             _ => {}
         }
     }
+    if dialect == Dialect::SqlServer && native == "uniqueidentifier" {
+        // Read in uppercase, and every other database writes it in lowercase.
+        let text = format!("lower(convert(varchar(36), {X}))");
+        return Mapping::new(ColType::Text, &text, Filter::Uuid(X.into()), None);
+    }
     match code {
         // BIT(n) is a string of bits for some.
         -7 if size > 1 && dialect != Dialect::SqlServer => opaque(ColType::Text),

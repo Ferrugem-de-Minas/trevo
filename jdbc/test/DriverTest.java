@@ -208,6 +208,40 @@ public class DriverTest {
             }
         }
         if (checked < 80) throw new AssertionError("only " + checked);
+        moments(c);
+    }
+
+    /** The hour of the clock with a column without a time zone, and the instant with one that has it. */
+    static void moments(Connection c) throws Exception {
+        java.util.TimeZone before = java.util.TimeZone.getDefault();
+        try {
+            for (String zone : new String[] {"America/Sao_Paulo", "UTC", "Asia/Kolkata"}) {
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(zone));
+                Timestamp instant = Timestamp.from(Instant.parse("2026-02-28T13:14:15.123456Z"));
+                Timestamp clock = Timestamp.valueOf("2026-02-28 13:14:15.123456");
+                java.util.Calendar utc = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+                equal("1", moment(c, "tz = ?", p -> p.setTimestamp(1, instant)));
+                equal("1", moment(c, "ts = ?", p -> p.setTimestamp(1, clock)));
+                equal("1", moment(c, "tz = ?", p -> p.setTimestamp(1, instant, utc)));
+                equal("1", moment(c, "ts = ?", p -> p.setTimestamp(1, instant, utc)));
+                equal("1", moment(c, "date_trunc('second', tz) = date_trunc('second', cast(? as timestamptz))",
+                    p -> p.setObject(1, new java.util.Date(instant.getTime()))));
+                equal("1", moment(c, "date_trunc('second', ts) = date_trunc('second', ?)", p -> p.setObject(1, new java.util.Date(clock.getTime()))));
+            }
+        } finally {
+            java.util.TimeZone.setDefault(before);
+        }
+    }
+
+    interface Setter { void set(PreparedStatement p) throws SQLException; }
+
+    static String moment(Connection c, String condition, Setter setter) throws SQLException {
+        try (PreparedStatement p = c.prepareStatement("select count(*) from vendas.tipos where " + condition)) {
+            setter.set(p);
+            ResultSet r = p.executeQuery();
+            r.next();
+            return r.getString(1);
+        }
     }
 
     /** A number is the same with more zeros, and bytes don't know how to compare themselves. */

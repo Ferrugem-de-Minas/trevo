@@ -186,6 +186,15 @@ async fn sql_server() {
         "2|-1|-0.05|1900-01-01|1969-12-31T23:59:59.999999|1969-12-31T23:59:59.999999Z|ABC|",
     ];
     everything("sqlserver", "sqlserver.tipos", expected).await;
+    // It shows them in uppercase, and nothing would be equal to the ones of another database.
+    let Some((e, apart)) = sessions("sqlserver").await else { return };
+    let key = "0b8a3f0e-1111-4222-8333-444455556666";
+    for e in [&e, &apart] {
+        for condition in [format!("t.u = '{key}'"), format!("t.u in (select '{key}')"), "t.u like '0b8a%-444455556666'".into()] {
+            let sql = format!("select t.u from sqlserver.tipos t where {condition}");
+            assert_eq!(rows(e, &sql).await, [key], "{sql}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

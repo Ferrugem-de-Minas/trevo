@@ -23,7 +23,7 @@ use futures::StreamExt;
 
 use super::catalog::RemoteTable;
 use super::federation;
-use crate::domain::dialect::Dialect;
+use crate::domain::dialect::{Ansi, Dialect};
 use crate::domain::literal::storable;
 use crate::domain::types::{at, ColType, Column, Filter};
 use crate::domain::values::{value, Value};
@@ -130,7 +130,19 @@ fn fitted(batch: RecordBatch, columns: &[(usize, &Column)]) -> Result<RecordBatc
 
 fn cell(batch: &RecordBatch, i: usize, row: usize, column: &Column, dialect: Dialect) -> Result<String> {
     let found = value(batch.column(i).as_ref(), row, column.ty());
-    storable(&found, column.ty(), dialect).map_err(|e| DataFusionError::Execution(format!("column {}: {e}", column.name)))
+    stored(&found, column, dialect).map_err(|e| DataFusionError::Execution(format!("column {}: {e}", column.name)))
+}
+
+/// The value as a constant that the column takes.
+fn stored(found: &Value, column: &Column, dialect: Dialect) -> std::result::Result<String, String> {
+    let sql = storable(found, column.ty(), dialect)?;
+    let native = column.native.to_lowercase();
+    // A constant of bytes is a text for Db2, that these types don't take.
+    Ok(match (found, dialect) {
+        (Value::Bytes(_), Dialect::Ansi(Ansi::Db2)) if native.contains("blob") => format!("blob({sql})"),
+        (Value::Bytes(_), Dialect::Ansi(Ansi::Db2)) if native.contains("binary") => format!("varbinary({sql})"),
+        _ => sql,
+    })
 }
 
 async fn insert(ctx: &SessionContext, table: &RemoteTable, input: &Arc<LogicalPlan>, named: Vec<String>) -> Result<u64> {
@@ -297,7 +309,7 @@ async fn update(ctx: &SessionContext, table: &RemoteTable, dml: &DmlStatement) -
             for ((i, _), v) in changed.iter().zip(&constants) {
                 let c = &table.columns[*i];
                 let array = v.cast_to(&c.ty().arrow())?.to_array()?;
-                let sql = storable(&value(array.as_ref(), 0, c.ty()), c.ty(), q)
+                let sql = stored(&value(array.as_ref(), 0, c.ty()), c, q)
                     .map_err(|e| DataFusionError::Execution(format!("column {}: {e}", c.name)))?;
                 set.push(format!("{} = {sql}", c.quoted(q)));
             }

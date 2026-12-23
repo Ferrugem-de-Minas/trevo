@@ -255,6 +255,9 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 - PostgreSQL and MySQL use TLS when the server offers it. To require it and check the certificate, add
   `?sslmode=verify-full` (PostgreSQL) or `?ssl-mode=VERIFY_IDENTITY` (MySQL). For ClickHouse, use `https://user:password@host:8443/database`.
 - `?` parameters are sent as values, never pasted into the SQL.
+- Dates with a time zone are compared by instant, even when each database keeps another zone. A `java.sql.Timestamp` given to `?` is
+  that instant next to a column with a time zone, and the hour on the clock of your program next to one without.
+- A text is compared with a number as a number: `'007' = 7`. When the text isn't one, it is an error; use `cast` to compare them as text.
 - The engine runs in a process of its own, copied from the JAR to the user's cache folder (`~/.cache/trevo` on Linux).
   If it stops, the program that uses the driver goes on.
 
@@ -290,6 +293,10 @@ jdbc/test.sh                         # builds the JAR and tests it through JDBC,
 
 The rule that matters most: **sending a filter may bring extra rows, never fewer.** A test compares, for each column, value and
 operator, the result with and without sending the filter.
+
+`tests/random.rs` writes queries and changes at random, over all the databases, and compares each result with the one of PostgreSQL
+over a copy of the data. They are new ones each time. A failure shows its seed: run it again with `TREVO_RANDOM_SEED=<seed>`, and
+`TREVO_RANDOM_QUERIES=1000` runs ten times as many.
 
 ## License
 

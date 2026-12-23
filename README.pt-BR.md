@@ -255,6 +255,9 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
 - PostgreSQL e MySQL usam TLS quando o servidor oferece. Para exigir e conferir o certificado, acrescente
   `?sslmode=verify-full` (PostgreSQL) ou `?ssl-mode=VERIFY_IDENTITY` (MySQL). No ClickHouse, use `https://usuario:senha@host:8443/banco`.
 - Os parâmetros `?` são enviados como valores, nunca colados no SQL.
+- Datas com fuso horário são comparadas pelo instante, mesmo quando cada banco guarda outro fuso. Um `java.sql.Timestamp` passado
+  para o `?` vale como esse instante ao lado de uma coluna com fuso, e como a hora do relógio do seu programa ao lado de uma sem fuso.
+- Um texto é comparado com um número como número: `'007' = 7`. Quando o texto não é um número, dá erro; use `cast` para comparar como texto.
 - O motor roda em um processo próprio, copiado do JAR para a pasta de cache do usuário (`~/.cache/trevo` no Linux).
   Se ele parar, o programa que usa o driver continua.
 
@@ -290,6 +293,10 @@ O `tests/jdbc.rs` precisa dos drivers que o `dev/drivers.sh` baixa, e o `tests/s
 
 A regra mais importante: **mandar um filtro pode trazer linhas a mais, nunca a menos.** Um teste compara, para cada coluna,
 valor e operador, o resultado com e sem o envio do filtro.
+
+O `tests/random.rs` escreve consultas e alterações aleatórias, sobre todos os bancos, e compara cada resultado com o do PostgreSQL
+sobre uma cópia dos dados. A cada vez são outras. Uma falha mostra a semente: repita com `TREVO_RANDOM_SEED=<semente>`, e
+`TREVO_RANDOM_QUERIES=1000` roda dez vezes mais.
 
 ## Licença
 

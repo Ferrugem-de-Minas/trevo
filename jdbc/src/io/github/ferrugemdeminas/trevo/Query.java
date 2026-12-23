@@ -214,11 +214,10 @@ final class Query {
         } else if (v instanceof LocalTime) {
             out.writeByte(Column.TIME);
             out.writeLong(((LocalTime) v).toNanoOfDay() / 1000);
-        } else if (v instanceof Timestamp) {
-            // An hour here and an instant: the engine takes the one that the query needs.
+        } else if (v instanceof Moment) {
             out.writeByte(14);
-            out.writeLong(micros(((Timestamp) v).toInstant()));
-            out.writeInt((int) java.time.Duration.between(((Timestamp) v).toInstant(), ((Timestamp) v).toLocalDateTime().toInstant(ZoneOffset.UTC)).getSeconds());
+            out.writeLong(micros(((Moment) v).instant));
+            out.writeInt(((Moment) v).offset);
         } else if (v instanceof LocalDateTime) {
             out.writeByte(Column.TIMESTAMP);
             out.writeLong(micros(((LocalDateTime) v).toInstant(ZoneOffset.UTC)));
@@ -238,18 +237,34 @@ final class Query {
         return Math.addExact(Math.multiplyExact(i.getEpochSecond(), 1_000_000L), i.getNano() / 1000);
     }
 
+    /** An instant that also has an hour on some clock: the engine takes the one that the query needs. */
+    private static final class Moment {
+        final Instant instant;
+        final int offset;
+
+        Moment(Instant instant, int offset) {
+            this.instant = instant;
+            this.offset = offset;
+        }
+
+        static Moment of(Timestamp v) {
+            Instant shown = v.toLocalDateTime().toInstant(ZoneOffset.UTC);
+            return new Moment(v.toInstant(), (int) (shown.getEpochSecond() - v.toInstant().getEpochSecond()));
+        }
+    }
+
     static Object normalize(Object v) throws SQLException {
         if (v == null || v instanceof Boolean || v instanceof Long || v instanceof Double || v instanceof BigDecimal
                 || v instanceof LocalDate || v instanceof LocalTime || v instanceof LocalDateTime || v instanceof Instant
-                || v instanceof byte[] || v instanceof String) return v;
+                || v instanceof Moment || v instanceof byte[] || v instanceof String) return v;
         if (v instanceof Integer || v instanceof Short || v instanceof Byte) return ((Number) v).longValue();
         // Through text, so that 0.1f becomes 0.1.
         if (v instanceof Float) return Double.valueOf(v.toString());
         if (v instanceof java.math.BigInteger) return new BigDecimal((java.math.BigInteger) v);
         if (v instanceof Date) return ((Date) v).toLocalDate();
         if (v instanceof Time) return ((Time) v).toLocalTime();
-        if (v instanceof Timestamp) return ((Timestamp) v).clone();
-        if (v instanceof java.util.Date) return ((java.util.Date) v).toInstant();
+        if (v instanceof Timestamp) return Moment.of((Timestamp) v);
+        if (v instanceof java.util.Date) return Moment.of(new Timestamp(((java.util.Date) v).getTime()));
         if (v instanceof OffsetDateTime) return ((OffsetDateTime) v).toInstant();
         if (v instanceof ZonedDateTime) return ((ZonedDateTime) v).toInstant();
         if (v instanceof java.util.UUID || v instanceof Character) return v.toString();
@@ -332,6 +347,9 @@ final class Query {
     public void setDate(int i, Date v) throws SQLException { set(i, v); }
     public void setTime(int i, Time v) throws SQLException { set(i, v); }
     public void setTimestamp(int i, Timestamp v) throws SQLException { set(i, v); }
+    public void setTimestamp(int i, Timestamp v, java.util.Calendar calendar) throws SQLException {
+        set(i, v == null || calendar == null ? v : new Moment(v.toInstant(), calendar.getTimeZone().getOffset(v.getTime()) / 1000));
+    }
     public void setBlob(int i, java.sql.Blob v) throws SQLException { set(i, v == null ? null : v.getBytes(1, (int) v.length())); }
     public void setClob(int i, java.sql.Clob v) throws SQLException { set(i, v == null ? null : v.getSubString(1, (int) v.length())); }
     public void setNClob(int i, java.sql.NClob v) throws SQLException { setClob(i, v); }

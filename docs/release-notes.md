@@ -1,16 +1,21 @@
-**If you compare or join decimals, update**: some of these comparisons lost rows without an error. This and the other problems came up when thousands of random queries, over up to five databases at the same time, were run both in Trevo and in PostgreSQL.
+**If you use `java.sql.Timestamp` with columns that have a time zone, update**: until now the driver sent the hour on the clock without its zone.
 
 **Fixed: wrong results**
-- **A large decimal compared with a number**, as in `where total = 999999999.999`, could find nothing.
-- **A decimal joined or compared with a floating point number**, as when an amount in SQLite meets one in PostgreSQL. Rows were missing from joins, UNION, INTERSECT and EXCEPT when the amounts were large.
-- **The average and the division of `numeric`** are rounded, instead of cut at the last decimal place: 0.8916667 and not 0.8916666.
+- **A `java.sql.Timestamp` given to `?`, with a column that has a time zone**: `where created_at = ?` found nothing, and an INSERT or UPDATE could store a moment some hours away, unless your program runs in UTC. If you wrote to such columns this way, check those rows.
+- **`cast(x as timestamptz)`** lost the time zone.
+- **An UPDATE that sets a column to itself** said that it changed 0 rows.
+
+**Fixed: failures**
+- **A long list of keys sent to MongoDB** and other sources of documents could stop the query with an internal error.
+- **A join larger than the memory** sometimes failed with "Resources exhausted" instead of going to the disk.
 
 **Fixed: queries that were refused**
-- **The same column or function twice**, as in `select count(*), count(*)` or `select a.id, a.id`, also in a UNION and in a subquery.
-- **`coalesce(day, '2024-01-01')`**: a date or a time with a text.
-- **`exists` and `in (select …)` in the ON of a join**, or inside `count(case when …)`. In a LEFT, RIGHT or FULL JOIN, the subquery can use the columns of one side only.
-- **`x in (select s.k … where s.k < …)`**, where the column of the subquery is also in its condition.
-- **A join with ClickHouse** failed with "Convert overflow" when a key was too large for its column.
-- **`abs`** of the smallest integer failed in the database, even in a row that the query didn't use.
+- **`?` inside `sum`, `coalesce` and other functions**, and a NULL in a parameter.
+- **A column next to its own cast**, as in `select a.day, cast(a.day as date)`, or `max(day)` with `max(cast(day as timestamp))`.
+- **`case when a.total >= b.id then a.total else 0 end`** in a subquery with DISTINCT or GROUP BY.
+- **A ClickHouse decimal compared with a column** that has larger numbers.
+- **Dates far away**, such as `timestamp '9999-12-31 00:00:00'`.
+
+Every change to Trevo is now tested with new random queries and changes, over all the databases of its tests, and PostgreSQL says what each result has to be.
 
 The [README](https://github.com/Ferrugem-de-Minas/trevo#readme) explains each part.
