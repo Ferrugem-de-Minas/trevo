@@ -125,7 +125,7 @@ async fn every_part_sees_the_same_moment() {
     let changing = tokio::spawn({
         let pool = pool.clone();
         async move {
-            for i in 0i32.. {
+            for i in (0i32..360).cycle() {
                 let sql =
                     "update contas set saldo = saldo + case when id % 2 = 0 then $1 else -$1 end where (id - 1) / 2 % 40 = $2";
                 sqlx::query(sql).bind(i % 9 + 1).bind(i % 40).execute(&pool).await.unwrap();
