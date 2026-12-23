@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -58,7 +59,7 @@ final class Rows {
             statement = connection.createStatement();
             statement.setFetchSize(PAGE);
             if (cancelled) throw new SQLException("the query was cancelled");
-            result = statement.executeQuery(sql);
+            result = result(statement);
             for (int i = 0; strict && i < places.length; i++) places[i] = names[i].isEmpty() ? 0 : result.findColumn(names[i]);
             open = true;
         } catch (SQLException | RuntimeException e) {
@@ -66,6 +67,17 @@ final class Rows {
             database.giveBack(connection);
             throw e;
         }
+    }
+
+    /** Some databases send a count or a warning first, where `executeQuery` gives up. */
+    private ResultSet result(Statement statement) throws SQLException {
+        boolean rows = statement.execute(sql);
+        while (!rows && statement.getUpdateCount() != -1) rows = statement.getMoreResults();
+        ResultSet found = rows ? statement.getResultSet() : null;
+        if (found != null) return found;
+        SQLException wrong = new SQLException("the database gave no result");
+        SQLWarning said = statement.getWarnings();
+        throw said == null ? wrong : new SQLException("the database gave no result: " + said.getMessage(), said);
     }
 
     /** Writes the next rows. False when there are no more, and the result is closed. */

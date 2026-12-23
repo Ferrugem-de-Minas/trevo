@@ -11,6 +11,7 @@
 - **Several joins in a row with `using`**, which said that the column was ambiguous.
 - **A time compared with `cast(moment as time)`**, in joins, `in`, `between`, `union` and others.
 - **`>= any (select …)` and `all`** when the subquery uses the same column in its condition.
+- **JDBC sources that send a warning or a count before the result**: the query failed. When there is no result at all, the error now says what the database said.
 
 **Faster**
 - **`x < any (select …)` and `> all (select …)`** compare with the smallest or the largest value, and not with every row.
