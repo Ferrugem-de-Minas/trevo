@@ -6,5 +6,6 @@ pub mod condition;
 pub mod dialect;
 pub mod json;
 pub mod literal;
+pub mod nested;
 pub mod types;
 pub mod values;

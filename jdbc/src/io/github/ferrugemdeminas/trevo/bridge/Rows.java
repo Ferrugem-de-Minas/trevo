@@ -38,6 +38,7 @@ final class Rows {
     /** The drivers that need it are also strict: a smallint is not a long for them. */
     private final boolean strict;
     private boolean open;
+    private boolean borrowed;
 
     Rows(Database database, DataInputStream in) throws IOException {
         this.database = database;
@@ -53,8 +54,14 @@ final class Rows {
         }
     }
 
-    synchronized void start() throws SQLException {
-        connection = database.borrow(false);
+    void start() throws SQLException {
+        start(null);
+    }
+
+    /** `within` is the connection of a transaction, which goes on after this. */
+    synchronized void start(Connection within) throws SQLException {
+        borrowed = within == null;
+        connection = borrowed ? database.borrow(false) : within;
         try {
             statement = connection.createStatement();
             statement.setFetchSize(PAGE);
@@ -64,7 +71,7 @@ final class Rows {
             open = true;
         } catch (SQLException | RuntimeException e) {
             Database.quietly(statement);
-            database.giveBack(connection);
+            if (borrowed) database.giveBack(connection);
             throw e;
         }
     }
@@ -113,7 +120,7 @@ final class Rows {
         open = false;
         Database.quietly(result);
         Database.quietly(statement);
-        database.giveBack(connection);
+        if (borrowed) database.giveBack(connection);
     }
 
     void cancel() {

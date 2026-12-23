@@ -1,5 +1,7 @@
 package io.github.ferrugemdeminas.trevo.bridge;
 
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -18,6 +20,13 @@ final class Transaction {
         try (Statement statement = connection.createStatement()) {
             return statement.execute(sql) ? 0 : Math.max(0, statement.getUpdateCount());
         }
+    }
+
+    /** A query that sees what was done here, or a change that gives rows. */
+    synchronized Rows read(DataInputStream in) throws SQLException, IOException {
+        Rows rows = new Rows(database, in);
+        rows.start(connection);
+        return rows;
     }
 
     synchronized void commit() throws SQLException {

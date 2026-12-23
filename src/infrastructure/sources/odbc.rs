@@ -709,6 +709,24 @@ impl Writer for Changing {
         .await
     }
 
+    async fn read(&mut self, sql: &str, columns: &[Column]) -> Result<Vec<RecordBatch>, String> {
+        let (sql, columns) = (sql.to_string(), columns.to_vec());
+        self.with(move |c| {
+            let s = c.run(&sql)?;
+            let (mut done, mut batch) = (vec![], BatchBuilder::new(&columns));
+            while s.next()? {
+                let row = columns.iter().enumerate().map(|(i, c)| s.value(i, c.ty()));
+                batch.push(&row.collect::<Result<Vec<_>, _>>()?)?;
+                if batch.rows == BATCH_ROWS {
+                    done.push(batch.finish()?);
+                }
+            }
+            done.push(batch.finish()?);
+            Ok(done)
+        })
+        .await
+    }
+
     async fn commit(mut self: Box<Self>) -> Result<(), String> {
         self.with(|c| {
             // SAFETY: the handle is valid. 0 is commit.

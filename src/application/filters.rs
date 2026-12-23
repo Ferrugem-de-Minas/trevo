@@ -18,6 +18,7 @@ use datafusion::physical_expr::expressions::{
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 
 use super::expressions::Text;
+use super::overflow;
 use crate::domain::dialect::Dialect;
 use crate::domain::literal::{comparable, is_uuid};
 use crate::domain::types::{arrow_schema, at, ColType, Column, Filter, X};
@@ -253,7 +254,9 @@ impl Translator<'_> {
         if let Some(cast) = expr.downcast_ref::<CastExpr>() {
             return self.wider(cast);
         }
-        if let Some(b) = expr.downcast_ref::<BinaryExpr>().filter(|b| *b.op() != Operator::StringConcat) {
+        let checked = overflow::operation(expr);
+        let binary = checked.as_ref().or_else(|| expr.downcast_ref::<BinaryExpr>());
+        if let Some(b) = binary.filter(|b| *b.op() != Operator::StringConcat) {
             let ty = b.data_type(&arrow_schema(self.columns)).ok()?;
             return self.arithmetic(b, ColType::from_arrow(&ty));
         }

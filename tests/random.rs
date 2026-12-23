@@ -174,3 +174,112 @@ async fn fill_targets(judge: &Judge, shapes: &[&Shape]) {
         engine.execute_on(shape.name, &shape.create("r_w", false)).await.unwrap();
     }
 }
+
+/// Several connections change the same rows at the same time. What went well is there,
+/// once, and what failed left nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_changes_at_the_same_time() {
+    if std::env::var("TREVO_TEST_DATABASES").is_err() {
+        return;
+    }
+    let place = folder("random-together");
+    let _ = std::fs::remove_dir_all(&place);
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::File::create(place.join("lt.db")).unwrap();
+    let first = open("together", "").await;
+    const SOURCES: [&str; 4] = ["pg", "my", "ma", "lt"];
+    for s in SOURCES {
+        let _ = first.execute_on(s, "drop table if exists r_t").await;
+        let sql = "create table r_t (id int primary key, n bigint not null, t varchar(20))";
+        first.execute_on(s, sql).await.unwrap_or_else(|e| panic!("{s}: {e}"));
+    }
+    // Each one as another program would be, with connections of its own.
+    let engines = futures::future::join_all((0..3).map(|_| open("together", ""))).await;
+    let work = SOURCES.iter().flat_map(|s| (0..6).map(move |worker| (*s, worker)));
+    let done = futures::future::join_all(work.map(|(s, worker)| {
+        let engine = &engines[worker % engines.len()];
+        async move {
+            let mut dice = Dice(seed() * 1000 + worker as u64 + s.as_bytes()[0] as u64 * 50);
+            // What each row should have, by what this worker added.
+            let mut added = std::collections::BTreeMap::<usize, i64>::new();
+            let mut failures = vec![];
+            for _ in 0..common::judge::count(25) {
+                let (a, b, n) = (1 + dice.below(6), 7 + dice.below(6), 1 + dice.below(9) as i64);
+                let returning = dice.of(&["", " returning id, n"]);
+                // Another table makes Trevo find the rows here, and change them by key.
+                let from = dice.of(&["", " from (values (1), (2)) v(x)"]);
+                let and = if from.is_empty() { "" } else { " and v.x = 1" };
+                let (sql, changes) = match dice.below(4) {
+                    0 | 1 => (
+                        format!(
+                            "insert into {s}.r_t (id, n) values ({a}, {n}), ({b}, {n}) \
+                             on conflict (id) do update set n = r_t.n + excluded.n{returning}"
+                        ),
+                        vec![(a, n), (b, n)],
+                    ),
+                    2 => (
+                        // From one to the other, so that the sum stays.
+                        format!(
+                            "update {s}.r_t as o set n = case when o.id = {a} then o.n - {n} else o.n + {n} end{from} \
+                             where o.id in ({a}, {b}){and} and (select count(*) from {s}.r_t c where c.id in ({a}, {b})) = 2{returning}"
+                        ),
+                        vec![(a, -n), (b, n)],
+                    ),
+                    _ => (format!("update {s}.r_t as o set n = n + {n}{from} where o.id = {a}{and}{returning}"), vec![(a, n)]),
+                };
+                let changed = match engine.run(&sql, vec![], None).await {
+                    Ok(trevo::application::engine::Outcome::Changed(n)) => n as usize,
+                    Ok(trevo::application::engine::Outcome::Rows(rows)) => {
+                        let batches = futures::StreamExt::collect::<Vec<_>>(rows).await;
+                        batches.into_iter().map(|b| b.unwrap().num_rows()).sum()
+                    }
+                    Err(e) => {
+                        failures.push(e);
+                        continue;
+                    }
+                };
+                // Before the first INSERT there may be nothing to update.
+                assert!(changed == 0 || changed == changes.len(), "{s}: {sql} changed {changed}");
+                if changed > 0 {
+                    changes.into_iter().for_each(|(id, n)| *added.entry(id).or_default() += n);
+                }
+            }
+            (s, added, failures)
+        }
+    }))
+    .await;
+    for s in SOURCES {
+        let mut expected = std::collections::BTreeMap::<usize, i64>::new();
+        let (mut failures, mut all) = (vec![], 0);
+        for (_, added, failed) in done.iter().filter(|d| d.0 == s) {
+            added.iter().for_each(|(id, n)| *expected.entry(*id).or_default() += n);
+            failures.extend(failed);
+            all += common::judge::count(25);
+        }
+        println!("{s}: {} of {all} failed: {:.200}", failures.len(), failures.first().map_or("", |f| f.as_str()));
+        let expected: Vec<String> = expected.iter().map(|(id, n)| format!("{id}|{n}")).collect();
+        assert_eq!(
+            common::rows(&first, &format!("select id, n from {s}.r_t order by id")).await,
+            expected,
+            "{s}, seed {}",
+            seed()
+        );
+        // Losing a race is an error that says so, and never one about something else.
+        for f in failures {
+            let known = [
+                "a row changed",
+                "deadlock",
+                "Deadlock",
+                "duplicate",
+                "Duplicate",
+                "UNIQUE",
+                "locked",
+                "Lock",
+                "serialize",
+                "changed since",
+            ];
+            assert!(known.iter().any(|k| f.contains(k)), "{s}: {f}");
+        }
+        first.execute_on(s, "drop table r_t").await.unwrap();
+    }
+}

@@ -68,7 +68,7 @@ final class Query {
         return proxy;
     }
 
-    /** Turns each ? into $1, $2... except inside texts, quoted names and comments. */
+    /** Turns each ? into $1, $2... except inside texts, quoted names and comments. ?? is just a ?. */
     static String number(String sql, int[] count) {
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < sql.length(); ) {
@@ -97,7 +97,11 @@ final class Query {
                 } while (depth > 0 && end < sql.length());
                 end = Math.min(end, sql.length());
             }
-            if (c == '?') out.append('$').append(++count[0]);
+            if (sql.startsWith("??", i)) {
+                // The operator ? of JSON, as in the driver of PostgreSQL.
+                out.append('?');
+                end = i + 2;
+            } else if (c == '?') out.append('$').append(++count[0]);
             else out.append(sql, i, end);
             i = end;
         }
@@ -126,12 +130,15 @@ final class Query {
                 out.writeInt(id);
                 Wire.put(out, sql);
                 out.writeInt(maxRows);
-                out.writeBoolean(onlyQueries || session.onlyQueries());
+                // 1 lets a change with RETURNING run, because it gives rows.
+                out.writeByte(session.onlyQueries() ? 2 : onlyQueries ? 1 : 0);
                 writeOptions(out, runAtSource, bound);
             }));
-            if (in.readUnsignedByte() == 1) {
+            int answer = in.readUnsignedByte();
+            // 2 is a change with RETURNING, which gives rows.
+            if (answer != 0) session.changed();
+            if (answer == 1) {
                 updated = in.readLong();
-                session.changed();
                 return;
             }
             Column[] columns = new Column[in.readInt()];

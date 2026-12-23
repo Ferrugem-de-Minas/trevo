@@ -206,6 +206,10 @@ impl Trial {
     pub async fn change(&mut self, sql: &str) -> Result<u64, String> {
         self.0.execute(sqlx::raw_sql(sql)).await.map(|r| r.rows_affected()).map_err(|e| e.to_string())
     }
+    async fn returned(&mut self, sql: &str) -> Result<Vec<Vec<Value>>, String> {
+        let rows = self.0.fetch_all(sqlx::raw_sql(sql)).await.map_err(|e| e.to_string())?;
+        Ok(rows.iter().map(judged).collect())
+    }
     pub async fn commit(self) {
         self.0.commit().await.unwrap();
     }
@@ -345,12 +349,38 @@ pub async fn changes(judge: &Judge, engine: &Engine, shapes: &[&Shape], targets:
             let change = writer.change(*target, "r_w", 1000 + n * 50);
             let (sql, params) = if n % 2 == 0 { (change.text(), vec![]) } else { change.with_parameters() };
             let mut trial = judge.begin().await;
-            let right = trial.change(&change.for_judge()).await;
-            let ours = match engine.run(&sql, params, None).await {
-                Ok(Outcome::Changed(n)) => Ok(n),
-                Ok(_) => panic!("{sql} gave rows"),
-                Err(e) => Err(e),
+            let mut given = None;
+            let (right, ours) = match change.gives_rows() {
+                true => {
+                    let right = trial.returned(&change.for_judge()).await;
+                    let ours = match engine.run(&sql, params, None).await {
+                        Ok(Outcome::Rows(rows)) => {
+                            let batches: Result<Vec<_>, _> = rows.collect::<Vec<_>>().await.into_iter().collect();
+                            batches.map(|b| found(&b)).map_err(message)
+                        }
+                        Ok(_) => panic!("{sql} gave no rows"),
+                        Err(e) => Err(e),
+                    };
+                    let count = |r: &Result<Vec<Vec<Value>>, String>| r.as_ref().map(|r| r.len() as u64).map_err(String::clone);
+                    let counts = (count(&right), count(&ours));
+                    if ours.is_ok() {
+                        given = compare(&right, ours, &change);
+                    }
+                    counts
+                }
+                false => {
+                    let right = trial.change(&change.for_judge()).await;
+                    let ours = match engine.run(&sql, params, None).await {
+                        Ok(Outcome::Changed(n)) => Ok(n),
+                        Ok(_) => panic!("{sql} gave rows"),
+                        Err(e) => Err(e),
+                    };
+                    (right, ours)
+                }
             };
+            if let Some(difference) = given {
+                wrong.push(format!("the rows of {}\n{difference}", change.text()));
+            }
             match (&right, &ours) {
                 (Ok(a), Ok(b)) if a == b => done += 1,
                 (_, Err(e)) if right.is_err() || refused(e) => refusals += 1,

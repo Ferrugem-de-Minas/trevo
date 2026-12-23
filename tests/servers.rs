@@ -6,8 +6,9 @@ mod common;
 use std::sync::Arc;
 
 use common::judge::{changes, check, count, seed, Judge, Way};
-use common::random::{inserts, kept, small, Dice, Shape, Writer, SERVERS, SHAPES};
+use common::random::{inserts, kept, large, small, Dice, Shape, Writer, SERVERS, SHAPES};
 use common::{error, rows, run};
+use futures::StreamExt;
 use trevo::application::engine::Engine;
 use trevo::infrastructure::{config::Config, sources::Connector};
 
@@ -244,8 +245,10 @@ async fn cassandra() {
 async fn random(name: &str, short: &str) {
     let Some(source) = source(name) else { return };
     let toml = format!("[sources]\n{short} = {source}\npg = 'postgres://trevo:trevo@127.0.0.1:56432/vendas'");
-    let open = || async {
-        let writable = toml.replace("'postgres:", "{ url = 'postgres:").replace("/vendas'", "/vendas', writable = true }");
+    let open = async |options: &str| {
+        let writable = format!("{options}\n{toml}")
+            .replace("'postgres:", "{ url = 'postgres:")
+            .replace("/vendas'", "/vendas', writable = true }");
         let e = Engine::open(&Config::from_toml(&writable).unwrap(), Arc::new(Connector::default())).await.unwrap();
         for m in e.members.all() {
             assert!(m.tables.is_ok(), "{}: {:?}", m.name, m.tables);
@@ -255,11 +258,15 @@ async fn random(name: &str, short: &str) {
     let judge = Judge::new(short).await;
     let server = SERVERS.iter().find(|s| s.name == short).unwrap();
     let shapes: Vec<&Shape> = vec![server, &SHAPES[0]];
-    let engine = open().await;
+    let engine = open("").await;
     engine.execute_on("pg", common::random::STATE).await.unwrap();
     for shape in &shapes {
-        for (n, table) in ["r_a", "r_b", "r_w"].into_iter().enumerate() {
-            let rows = if table == "r_w" { vec![] } else { small(&mut Dice(seed() * 1000 + n as u64), 14) };
+        for (n, table) in ["r_a", "r_b", "r_w", "r_l"].into_iter().enumerate() {
+            let rows = match table {
+                "r_w" => vec![],
+                "r_l" => large(12_000, 7919),
+                _ => small(&mut Dice(seed().wrapping_mul(1000) + n as u64), 14),
+            };
             let rows = kept(shape.name, rows);
             judge.put(shape, table, &rows).await;
             let mut all = vec![];
@@ -269,15 +276,26 @@ async fn random(name: &str, short: &str) {
                 let _ = engine.execute_on(shape.name, &format!("drop table {table}")).await;
                 all.push(shape.create(table, false));
             }
-            for sql in all.into_iter().chain(inserts(shape.name, table, &rows)) {
+            for sql in all {
                 engine.execute_on(shape.name, &sql).await.unwrap_or_else(|e| panic!("{}: {e}\n{sql}", shape.name));
+            }
+            // Some take one row at a time.
+            let rows = inserts(shape.name, table, &rows);
+            let done = futures::stream::iter(&rows).map(|sql| engine.execute_on(shape.name, sql)).buffer_unordered(8);
+            let done: Vec<Result<u64, String>> = done.collect().await;
+            if let Some(e) = done.into_iter().find_map(Result::err) {
+                panic!("{}, {table}: {e:.600}", shape.name);
             }
         }
     }
-    let engine = open().await;
+    let engine = open("").await;
     let mut writer = Writer::new(seed(), shapes.clone(), &["r_a", "r_b"]);
-    let queries = (0..count(400)).map(|_| writer.query()).collect();
+    let queries = (0..count(900)).map(|_| writer.query()).collect();
     check(&judge, queries, &[(&engine, Way::There), (&engine, Way::Here), (&engine, Way::Parameters)], 4).await;
+    let few = open("memory_limit_mb = 32").await;
+    let mut writer = Writer::new(seed(), shapes.clone(), &["r_l"]);
+    let queries = (0..count(80)).map(|_| writer.large_query()).collect();
+    check(&judge, queries, &[(&engine, Way::There), (&few, Way::Here), (&few, Way::Parameters)], 4).await;
     if server.writable {
         changes(&judge, &engine, &shapes, &[0], &["r_a", "r_b"]).await;
     }

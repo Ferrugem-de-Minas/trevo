@@ -66,6 +66,33 @@ impl Dialect for Syntax {
         })
     }
 
+    /// The operators ?, ?| and ?& of JSON, where only an operator can be.
+    fn parse_infix(&self, parser: &mut Parser, left: &Expr, precedence: u8) -> Option<Result<Expr, ParserError>> {
+        if !question(parser) {
+            return None;
+        }
+        parser.advance_token();
+        let op = match parser.peek_token_ref().token {
+            Token::Pipe => BinaryOperator::QuestionPipe,
+            Token::Ampersand => BinaryOperator::QuestionAnd,
+            _ => BinaryOperator::Question,
+        };
+        if op != BinaryOperator::Question {
+            parser.advance_token();
+        }
+        let right = parser.parse_subexpr(precedence);
+        Some(right.map(|right| Expr::BinaryOp { left: Box::new(left.clone()), op, right: Box::new(right) }))
+    }
+
+    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
+        question(parser).then(|| Ok(self.prec_value(Precedence::PgOther)))
+    }
+
+    /// `INSERT INTO t AS x`, for ON CONFLICT.
+    fn supports_insert_table_alias(&self) -> bool {
+        true
+    }
+
     as_generic! {
         supports_unicode_string_literal, supports_partition_by_after_order_by, supports_array_join_syntax,
         supports_group_by_expr, supports_group_by_with_modifier, supports_left_associative_joins_without_parens,
@@ -92,6 +119,10 @@ impl Dialect for Syntax {
         supports_cte_without_as, supports_select_item_multi_column_alias, supports_xml_expressions,
         supports_aliased_function_args,
     }
+}
+
+fn question(parser: &Parser) -> bool {
+    matches!(&parser.peek_token_ref().token, Token::Placeholder(p) if p == "?")
 }
 
 /// Whether what comes next is `CAST(..., 'type')`.

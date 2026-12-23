@@ -136,6 +136,16 @@ async fn writes() {
         let failure = change(format!("insert into {t} (id) values (50), (51), (1)")).await;
         assert!(failure.is_err(), "{s}");
         assert_eq!(rows(e, &format!("select count(*) from {t}")).await, ["4"], "{s}");
+        // None of these databases has this SQL.
+        let sql = format!(
+            "insert into {t} (id, n, vc) values (2, 5, 'x'), (9, 90, 'y') \
+             on conflict (id) do update set n = tipos.n + excluded.n returning id, n, vc"
+        );
+        let mut got = rows(e, &sql).await;
+        got.sort();
+        assert_eq!(got, ["2|6.00|ABC", "9|90.00|y"], "{s}");
+        assert_eq!(rows(e, &format!("delete from {t} where id = 9 returning vc, id + 1")).await, ["y|10"], "{s}");
+        assert_eq!(rows(e, &format!("update {t} set n = 1 where id = 2 returning n")).await, ["1.00"], "{s}");
     }
 }
 

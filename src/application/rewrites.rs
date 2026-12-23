@@ -8,6 +8,7 @@
 //! - A subquery with one value for each row is aggregated: see `single` and `correlated`.
 //! - `x < any (select …)` compares with the largest value, and not with each one.
 //! - The average and the division of decimals are rounded, not cut.
+//! - A window with a `range` of a number has room to go past the largest one.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -16,17 +17,17 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, JoinType, ScalarValue};
-use datafusion::error::Result;
-use datafusion::logical_expr::expr::{AggregateFunction, InSubquery, SetComparison, SetQuantifier};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::expr::{AggregateFunction, InSubquery, SetComparison, SetQuantifier, WindowFunctionParams};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::{conjunction, merge_schema, split_conjunction_owned};
 use datafusion::logical_expr::{
     cast, lit, when, Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, Join, LogicalPlan, LogicalPlanBuilder, Operator,
-    Projection, Window,
+    Projection, Window, WindowFrame, WindowFrameBound, WindowFrameUnits,
 };
 use datafusion::optimizer::AnalyzerRule;
 
-use super::{correlated, single};
+use super::{correlated, nested, overflow, single};
 
 #[derive(Debug)]
 pub struct Rewrites;
@@ -38,6 +39,8 @@ impl AnalyzerRule for Rewrites {
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         let marks = Marks(Cell::new(0));
+        let plan = plan.transform_up_with_subqueries(nested::known_lists)?.data;
+        let plan = plan.transform_up_with_subqueries(overflow::constants)?.data;
         let plan = plan.transform_up_with_subqueries(name_in)?.data;
         let plan = plan.transform_up_with_subqueries(|node| match node {
             LogicalPlan::Join(join) => marks.join(join),
@@ -48,7 +51,7 @@ impl AnalyzerRule for Rewrites {
         let mut made = 0;
         let plan = plan.data.transform_up_with_subqueries(|node| correlated::node(node, &mut made))?.data;
         let plan = plan.transform_up_with_subqueries(divisions)?.data;
-        Ok(plan.transform_up_with_subqueries(averages)?.data)
+        Ok(plan.transform_up_with_subqueries(|node| in_wider_types(node, averages))?.data)
     }
 }
 
@@ -160,6 +163,18 @@ fn named_as(plan: LogicalPlan, schema: &DFSchema, change: impl Fn(usize, Expr) -
     Ok(LogicalPlan::Projection(Projection::try_new(columns.collect(), Arc::new(plan))?))
 }
 
+/// Each row is compared with every equal one of the subquery, and one of them is enough.
+fn without_repeated(e: Expr) -> Result<Expr> {
+    match e {
+        Expr::InSubquery(mut e) if e.subquery.outer_ref_columns.is_empty() => {
+            let plan = LogicalPlanBuilder::from(e.subquery.subquery.clone()).distinct()?.build()?;
+            e.subquery = e.subquery.with_plan(Arc::new(plan));
+            Ok(Expr::InSubquery(e))
+        }
+        e => Ok(e),
+    }
+}
+
 /// Makes the names of the new columns.
 struct Marks(Cell<usize>);
 
@@ -171,7 +186,7 @@ impl Marks {
                 return Ok(Transformed::no(e));
             }
             let name = format!("__trevo_mark{}", self.0.get());
-            take(&needs(&e), e.alias(&name))?;
+            take(&needs(&e), without_repeated(e)?.alias(&name))?;
             self.0.set(self.0.get() + 1);
             Ok(Transformed::new(Expr::Column(Column::from_name(name)), true, TreeNodeRecursion::Jump))
         })?;
@@ -296,22 +311,25 @@ fn wider(ty: &DataType, room: u8) -> Option<DataType> {
     }
 }
 
-/// The average over a window. What it gives is cast back, under the same name.
-fn window_averages(window: Window) -> Result<Transformed<LogicalPlan>> {
+type Wider = fn(&str, &DataType) -> Option<DataType>;
+
+/// Over a window. What it gives is cast back, under the same name.
+fn window_in_wider_types(window: Window, wider: Wider) -> Result<Transformed<LogicalPlan>> {
     let (input, before) = (window.input.schema().clone(), window.schema.clone());
     let first = input.fields().len();
     let (mut values, mut changed) = (vec![], vec![]);
     for (i, e) in window.window_expr.iter().enumerate() {
         let done = e.clone().transform_down(|e| {
             let Expr::WindowFunction(mut f) = e else { return Ok(Transformed::no(e)) };
-            let wide = match (&f.params.args[..], f.fun.name()) {
-                ([arg], "avg") => wider(&arg.get_type(input.as_ref())?, 14),
+            let wide = match &f.params.args[..] {
+                [arg] => wider(f.fun.name(), &arg.get_type(input.as_ref())?),
                 _ => None,
             };
-            let yes = wide.is_some();
+            let mut yes = wide.is_some();
             if let Some(wide) = wide {
                 f.params.args = vec![cast(f.params.args.remove(0), wide)];
             }
+            yes |= room_in_range(&mut f.params, input.as_ref())?;
             Ok(Transformed::new(Expr::WindowFunction(f), yes, TreeNodeRecursion::Jump))
         })?;
         if done.transformed {
@@ -330,10 +348,45 @@ fn window_averages(window: Window) -> Result<Transformed<LogicalPlan>> {
     Ok(Transformed::yes(plan))
 }
 
-fn averages(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+/// `range 3 following` next to the largest `bigint` doesn't fit in one, and then the
+/// planner takes everything up to the end, with the NULLs. In a decimal it fits.
+fn room_in_range(params: &mut WindowFunctionParams, input: &DFSchema) -> Result<bool> {
+    const WIDE: DataType = DataType::Decimal128(38, 0);
+    let frame = &params.window_frame;
+    let steps = |b: &WindowFrameBound| matches!(b, WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) if !v.is_null() && v.data_type().is_integer());
+    let [by] = &mut params.order_by[..] else { return Ok(false) };
+    if frame.units != WindowFrameUnits::Range
+        || !(steps(&frame.start_bound) || steps(&frame.end_bound))
+        || !by.expr.get_type(input)?.is_integer()
+    {
+        return Ok(false);
+    }
+    by.expr = cast(by.expr.clone(), WIDE);
+    let wide = |b: &WindowFrameBound| {
+        Ok::<_, DataFusionError>(match b {
+            WindowFrameBound::Preceding(v) => WindowFrameBound::Preceding(v.cast_to(&WIDE)?),
+            WindowFrameBound::Following(v) => WindowFrameBound::Following(v.cast_to(&WIDE)?),
+            WindowFrameBound::CurrentRow => WindowFrameBound::CurrentRow,
+        })
+    };
+    params.window_frame = WindowFrame::new_bounds(frame.units, wide(&frame.start_bound)?, wide(&frame.end_bound)?);
+    Ok(true)
+}
+
+/// 10 digits for the sum, 4 for the average.
+fn averages(name: &str, ty: &DataType) -> Option<DataType> {
+    if name == "avg" {
+        wider(ty, 14)
+    } else {
+        None
+    }
+}
+
+/// The aggregations that `wider` chooses, over values with more digits.
+pub fn in_wider_types(node: LogicalPlan, wider: Wider) -> Result<Transformed<LogicalPlan>> {
     let mut aggregate = match node {
         LogicalPlan::Aggregate(aggregate) => aggregate,
-        LogicalPlan::Window(window) => return window_averages(window),
+        LogicalPlan::Window(window) => return window_in_wider_types(window, wider),
         node => return Ok(Transformed::no(node)),
     };
     let before = aggregate.schema.clone();
@@ -343,9 +396,8 @@ fn averages(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let input = aggregate.input.schema();
         let done = e.clone().transform_down(|e| {
             let Expr::AggregateFunction(AggregateFunction { func, mut params }) = e else { return Ok(Transformed::no(e)) };
-            let wide = match (&params.args[..], func.name()) {
-                // 10 for the sum, 4 for the average.
-                ([arg], "avg") => wider(&arg.get_type(input.as_ref())?, 14),
+            let wide = match &params.args[..] {
+                [arg] => wider(func.name(), &arg.get_type(input.as_ref())?),
                 _ => None,
             };
             let yes = wide.is_some();

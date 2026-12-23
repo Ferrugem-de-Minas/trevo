@@ -428,3 +428,107 @@ async fn a_subquery_as_a_value() {
     assert!(error(&e, &two(1)).await.contains("more than one row"));
     assert_eq!(rows(&e, &two(9)).await, ["1|∅"]);
 }
+
+/// As in PostgreSQL, over texts, because every database gives them as text.
+#[tokio::test(flavor = "multi_thread")]
+async fn json_and_lists() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let js = r#"'{"bb": [1, 2.50, null], "a": {"x": "é"}, "t": null}'"#;
+    for (sql, expected) in [
+        (
+            "select J -> 'bb', J ->> 'a', J -> 'a' ->> 'x', J -> 'no', J ->> 't', J -> 't'",
+            r#"[1, 2.50, null]|{"x": "é"}|é|∅|∅|null"#,
+        ),
+        (
+            "select J -> 'bb' -> 1, J -> 'bb' ->> -3, J -> 0, J #> '{bb,-1}', J #>> '{a,x}', J #> '{}' is null",
+            "2.50|1|∅|null|é|false",
+        ),
+        (
+            "select J ? 'a', J ? 'x', J ?| array['x', 't'], J ?& '{a,x}', '[\"q\"]' ? 'q', J ? 'a' and false",
+            "true|false|true|false|true|false",
+        ),
+        (r#"select J @> '{"bb": [2.5]}', '{"a": {}}' <@ J, J @> '[]', '[1, 2]' @> '1', null @> J"#, "true|true|false|true|∅"),
+        ("select 1 = any('{1,2}'), 3 = any('[1, 2]'), 3 = any('{1,null}'), 1.0 = any('{1,x}' ) is null", "true|false|∅|∅"),
+        (
+            "select 5 > all('{1,2}'), 5 <> all('{5}'), null = any('{}'), 'a b' = any('{\"a b\",c}'), true = any('{f,t}')",
+            "true|false|false|true|true",
+        ),
+        ("select date '2024-01-02' = any('{2024-01-01,2024-01-02}'), 1.5 = any('{1.50}'), 1 < any('{1.5}')", "true|true|true"),
+        (
+            "select ('{7,8,9}')[2], ('{7}')[3], cardinality('{7,8}'), array_length('{7,8,null}', 1), cardinality('{}'), array_length('{}', 1)",
+            "8|∅|2|3|0|∅",
+        ),
+        (
+            "select '{1,2}' @> '{2}', array[1, 2] @> '{2,3}', '{1,2}' && array[2.0], '{1,null}' @> '{null}', '{1}' <@ '[1, 5]'",
+            "true|false|true|false|true",
+        ),
+        ("select x from unnest('{b,a}') t(x) order by 1 limit 1", "a"),
+    ] {
+        let sql = sql.replace('J', js);
+        match sql.contains("{1,x}") {
+            true => assert!(error(&e, &sql).await.contains('x'), "{sql}"),
+            false => assert_eq!(rows(&e, &sql).await, [expected], "{sql}"),
+        }
+    }
+    for sql in ["select 'a' -> 'b'", "select 1 = any('1')", "select '{1' && '{1}'"] {
+        let failure = error(&e, sql).await;
+        assert!(failure.contains("this text isn't"), "{sql}: {failure}");
+    }
+    // What one column has to be says nothing about the text that it is compared with.
+    let sql = "select count(*) from (values ('{\"a\": 1}'), ('{}')) a(doc) join (values ('note'), ('{\"a\": 1}')) b(t) on a.doc = b.t where a.doc ? 'a'";
+    assert_eq!(rows(&e, sql).await, ["1"]);
+    for value in ["(select max(b.n) from b where b.doc = a.doc)", "(select b.n from b where a.doc = b.doc)"] {
+        let sql = format!(
+            "with a as (select * from (values ('{{\"a\": 1}}'), ('{{}}')) v(doc)), b as (select * from (values ('note', 5), ('{{\"a\": 1}}', 7)) v(doc, n)) \
+             select {value} from a where a.doc ? 'a'"
+        );
+        assert_eq!(rows(&e, &sql).await, ["7"], "{sql}");
+    }
+    // Without rows, and with an empty list that could be an empty object.
+    assert!(rows(&e, "select 1 where 1 = any(case when random() > 2 then '{1}' end)").await.is_empty());
+    let sql = "select count(*) from remote('vendas', 'select array[]::int[] as a, ''[1, 2]'' as t') where a <@ t and not t <@ a";
+    assert_eq!(rows(&e, sql).await, ["1"]);
+    // The names of the columns are those of the query, and a parameter may be the list.
+    let sql = "select id, id = any($1) as there from vendas.pedidos where id = any($1) and '{\"a\": 1}' ? 'a' order by id";
+    let got = run(&e, sql, vec![ScalarValue::from("{2,3}")]).await.unwrap();
+    assert_eq!(common::text(&got), ["2|true", "3|true"]);
+}
+
+/// Past the largest number there is nothing, and not everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_next_to_the_largest_number() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let sql = "select n, count(*) over (order by n range between current row and 3 following), \
+               count(*) over (order by n desc range between 1 preceding and current row) \
+               from (values (1), (3), (9223372036854775807), (-9223372036854775808), (null)) t(n) order by n";
+    let expected = ["-9223372036854775808|1|1", "1|2|1", "3|1|1", "9223372036854775807|1|1", "∅|1|1"];
+    assert_eq!(rows(&e, sql).await, expected);
+}
+
+/// An error, as in the databases, and never a number that starts again from the smallest.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_does_not_fit_is_an_error() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let from = "from (values (9223372036854775807, 2), (1, 1)) t(v, n)";
+    for wrong in [
+        format!("select v + n {from}"),
+        format!("select n - 4 - v {from}"),
+        format!("select v * n {from}"),
+        format!("select sum(v) {from}"),
+        format!("select sum(v) over () {from}"),
+        format!("select n {from} where v + n > 0"),
+        format!("select max(v + n) {from}"),
+        "select 9223372036854775807 + 1".into(),
+        "select cast(2147483647 as int) + cast(n as int) from (values (1)) t(n)".into(),
+    ] {
+        let failure = error(&e, &wrong).await;
+        assert!(
+            ["doesn't fit", "Overflow", "overflow", "Can't cast", "out of range"].iter().any(|t| failure.contains(t)),
+            "{wrong}: {failure}"
+        );
+    }
+    let fine =
+        format!("select sum(v) - 1, sum(n), sum(cast(v as decimal(38,0)) + n), min(v - 1) {from} where n > 0 and v - n < v");
+    let fine = fine.replace("sum(v) - 1", "sum(v - 2)");
+    assert_eq!(rows(&e, &fine).await, ["9223372036854775804|3|9223372036854775811|0"]);
+}

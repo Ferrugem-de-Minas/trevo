@@ -24,7 +24,7 @@ use crate::domain::condition::{Condition, Op};
 use crate::domain::json;
 use crate::domain::literal::comparable;
 use crate::domain::values::{value, Value};
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::common::ScalarValue;
 
 mod op {
@@ -39,6 +39,7 @@ mod op {
     pub const COMMIT: u8 = 9;
     pub const DISCARD: u8 = 10;
     pub const CALL: u8 = 11;
+    pub const READ: u8 = 12;
 }
 
 type Answer = Result<Vec<u8>, String>;
@@ -351,9 +352,7 @@ impl Source for Jdbc {
         }));
         let query = self.call(op::QUERY, |args| {
             args.extend(cursor);
-            put(args, sql);
-            args.extend((columns.len() as u32).to_be_bytes());
-            args.extend(columns.iter().map(|c| c.ty().code()));
+            put_query(args, sql, columns);
             let by_name = self.dialect() == Dialect::Cassandra;
             args.push(by_name as u8);
             for c in columns.iter().filter(|_| by_name) {
@@ -372,13 +371,7 @@ impl Source for Jdbc {
                     return Err(self.discreet(e));
                 }
             };
-            let mut r = In(&page);
-            let mut batch = BatchBuilder::new(columns);
-            while r.u8()? != 0 {
-                let row = columns.iter().map(|c| r.value(c.ty())).collect::<Result<Vec<_>, _>>()?;
-                batch.push(&row)?;
-            }
-            let more = r.u8()? != 0;
+            let (mut batch, more) = In(&page).page(columns)?;
             if !more {
                 guard.finished();
                 if batch.rows > 0 {
@@ -539,6 +532,25 @@ impl Writer for Transaction {
         Ok(In(&self.bridge.call(op::EXECUTE, &args).await?).i64()? as u64)
     }
 
+    async fn read(&mut self, sql: &str, columns: &[Column]) -> Result<Vec<RecordBatch>, String> {
+        let mut args = self.id.to_vec();
+        put_query(&mut args, sql, columns);
+        // The columns come in the order that was asked.
+        args.push(0);
+        let cursor = NEXT_CURSOR.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        args.extend(cursor);
+        self.bridge.call(op::READ, &args).await?;
+        let mut done = vec![];
+        loop {
+            let page = self.bridge.call(op::FETCH, &cursor).await?;
+            let (mut batch, more) = In(&page).page(columns)?;
+            done.push(batch.finish()?);
+            if !more {
+                return Ok(done);
+            }
+        }
+    }
+
     async fn commit(mut self: Box<Self>) -> Result<(), String> {
         self.open = false;
         self.bridge.call(op::COMMIT, &self.id).await.map(|_| ())
@@ -554,6 +566,12 @@ impl Drop for Transaction {
             })));
         }
     }
+}
+
+fn put_query(out: &mut Vec<u8>, sql: &str, columns: &[Column]) {
+    put(out, sql);
+    out.extend((columns.len() as u32).to_be_bytes());
+    out.extend(columns.iter().map(|c| c.ty().code()));
 }
 
 fn put(out: &mut Vec<u8>, text: &str) {
@@ -585,6 +603,16 @@ impl<'a> In<'a> {
     }
     fn text(&mut self) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&self.bytes()?).into_owned())
+    }
+
+    /// The next rows, and whether there are more.
+    fn page(&mut self, columns: &[Column]) -> Result<(BatchBuilder, bool), String> {
+        let mut batch = BatchBuilder::new(columns);
+        while self.u8()? != 0 {
+            let row = columns.iter().map(|c| self.value(c.ty())).collect::<Result<Vec<_>, _>>()?;
+            batch.push(&row)?;
+        }
+        Ok((batch, self.u8()? != 0))
     }
 
     fn column(&mut self, known: &Known) -> Result<Column, String> {

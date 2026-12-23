@@ -18,7 +18,8 @@ use tokio::sync::{mpsc, Notify};
 
 use super::setup;
 use crate::application::catalog::{HOME, KEPT};
-use crate::application::engine::{message, Engine, Options, Outcome, Watch};
+use crate::application::changes::CHANGED;
+use crate::application::engine::{message, Allow, Engine, Options, Outcome, Watch};
 use crate::application::estimates::Step;
 use crate::application::kept::Keeping;
 use crate::domain::json;
@@ -180,12 +181,16 @@ impl Server {
                 let cursor = self.cursor(r.u32()?)?;
                 let sql = r.str()?;
                 let max_rows = r.u32()?;
-                let only_queries = r.u8()? != 0;
+                let allow = match r.u8()? {
+                    0 => Allow::Everything,
+                    1 => Allow::Rows,
+                    _ => Allow::Queries,
+                };
                 let run_at_source = r.choice()?;
                 let options = Options {
                     params: r.params()?,
                     max_rows: (max_rows > 0).then_some(max_rows as usize),
-                    only_queries,
+                    allow,
                     run_at_source,
                     watch: Some(cursor.watch.clone()),
                 };
@@ -197,8 +202,9 @@ impl Server {
                         out.extend((count as i64).to_be_bytes());
                     }
                     Outcome::Rows(stream) => {
-                        out.push(0);
                         let schema = stream.schema();
+                        // 2 when a change gave them.
+                        out.push(if schema.metadata().contains_key(CHANGED) { 2 } else { 0 });
                         let types: Vec<ColType> = schema.fields().iter().map(|f| ColType::from_arrow(f.data_type())).collect();
                         put_u32(&mut out, types.len() as u32);
                         for (field, ty) in schema.fields().iter().zip(&types) {

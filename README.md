@@ -114,6 +114,9 @@ select c.name, sum(o.total) from crm.customers c join sales.orders o on o.custom
 
 update goals.summary set total = 0 where customer in (select name from crm.customers where vip = 0);
 
+insert into goals.summary (customer, total) values ('Ana', 10)
+on conflict (customer) do update set total = summary.total + excluded.total returning customer, total;
+
 execute on goals create index by_customer on summary (customer);
 ```
 
@@ -121,6 +124,11 @@ execute on goals create index by_customer on summary (customer);
   transaction across databases or across statements, so `rollback()` after a change is an error and undoes nothing.
 - When the condition needs data from another database, Trevo changes the rows by primary key. If one of them
   changed in the meantime, the statement fails and nothing is saved.
+- **`on conflict` and `returning` work in every database that has transactions**, also in those without them, such as Oracle and SQL
+  Server. Trevo does them by primary key, so the table needs one, and `on conflict` accepts no other columns. `on duplicate key update`
+  works too. If another connection inserts the same key at the same moment, the statement fails and nothing is saved: run it again.
+- `returning` gives columns of the table that changes, and not those of `update … from`. When the database chooses the key of a new row,
+  it works in PostgreSQL, MySQL, MariaDB, SQLite, SQL Server and Db2. In JDBC, use `executeQuery` or `execute`.
 - `execute on source …` sends the statement as it is, in the SQL of that database.
 - ClickHouse has no transactions: an INSERT that fails halfway leaves what was already sent. UPDATE and DELETE need a
   condition that ClickHouse can check by itself.
@@ -245,7 +253,10 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
   `tables_file = "/home/ana/.cache/tables.json"`, at the top of the file, they are kept there and the next connection opens without asking the databases.
 - Trevo uses up to 1 GB of memory. A join that needs more goes to the disk, which is slower; change the limit with
   `memory_limit_mb = 4096` at the top of `trevo.toml`.
-- Types without an equivalent (JSON, arrays, enums, intervals…) arrive as text.
+- Types without an equivalent (JSON, arrays, enums, intervals…) arrive as text. An enum is compared and sorted as text, not in the order of its declaration.
+- The JSON operators of PostgreSQL work over those texts, from any database: `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|` and `?&`. So do
+  those of lists: `x = any(list)`, `list[1]` (which gives text), `@>`, `<@`, `&&`, `cardinality(list)` and `unnest(list)`. Trevo computes them, so the rows come
+  to it. In a JDBC `PreparedStatement`, write `??` for the operator `?`.
 - An average or a division of `numeric` has 4 more decimal places than the values, rounded. `cast(2.7 as int)` gives 2; for 3, use `round`.
 - `numeric` without a declared precision is rounded to 20 decimal places. ClickHouse's `DateTime64` keeps microseconds.
 - MySQL's `TIME` goes to 838 hours, so it arrives as text. Its date `0000-00-00` arrives as NULL. ClickHouse keeps dates from 1900 to 2299 (its `Date` and `DateTime`, fewer), and writing another one is an error.

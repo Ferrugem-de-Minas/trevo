@@ -227,6 +227,11 @@ impl Column {
         self.map.ty
     }
 
+    /// A list there, although it is a text here. Its `{}` isn't JSON.
+    pub fn is_list(&self) -> bool {
+        self.native.ends_with("[]") || self.native.starts_with("Array(")
+    }
+
     /// The way to write it in the SQL of its database.
     pub fn quoted(&self, dialect: Dialect) -> String {
         dialect.quote(self.real.as_ref().unwrap_or(&self.name))

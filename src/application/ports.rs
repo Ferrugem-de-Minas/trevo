@@ -190,6 +190,12 @@ pub trait Writer: Send {
     /// Gives the number of rows changed.
     async fn execute(&mut self, sql: &str) -> Result<u64, String>;
 
+    /// The rows of a query, which sees what the transaction did, or of a change that
+    /// gives rows. `sql` gives the `select` of each column, in order.
+    async fn read(&mut self, _sql: &str, _columns: &[Column]) -> Result<Vec<RecordBatch>, String> {
+        Err("this source can't read what it has just written".into())
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), String>;
 }
 

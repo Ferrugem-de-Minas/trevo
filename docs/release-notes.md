@@ -1,21 +1,20 @@
-**Update if you use `RIGHT` or `FULL JOIN … USING`, or `NATURAL JOIN`**: the columns that both sides share could come out empty.
+**Update if you add or multiply large whole numbers across databases**: a result that doesn't fit in a `bigint` came out as a wrong number.
 
 **Fixed: wrong results**
-- **`right join … using (id)`, `full join … using (id)` and `natural join`**: `id` was NULL in the rows that only the right side has. It now comes from the side that has the row, also in `select *`, in the same order of columns as in PostgreSQL.
-- **An expression that repeats a subquery next to a similar one**, as `case when d <> (select min(d) …) then (select min(d) …) when d <> (select max(d) …) …`, could use the value of one for the other.
+- **`+`, `-`, `*` and `sum()` past the largest `bigint` or `int`**, when Trevo computes them: the result started again from the smallest number, and an INSERT or an UPDATE could save it. It is now an error, as in the databases. Use `cast(x as decimal(38, 0))` when you need more.
+- **Windows with `range … following` or `preceding`** next to the largest `bigint` counted the NULLs too.
 
-**New: what was refused**
-- **A subquery that looks up a value for each row**, as `(select c.name from customers c where c.id = o.customer_id)`, without `max()` around it. More than one row is an error, as in other databases. `limit 1`, with or without an `order by`, and `distinct` work too.
-- **Subqueries with conditions other than `=`**, such as the running total `(select sum(s.total) from sales s where s.day <= x.day)`.
-- **`select id, (select id from …)`**, where two columns have the same name.
-- **Several joins in a row with `using`**, which said that the column was ambiguous.
-- **A time compared with `cast(moment as time)`**, in joins, `in`, `between`, `union` and others.
-- **`>= any (select …)` and `all`** when the subquery uses the same column in its condition.
-- **JDBC sources that send a warning or a count before the result**: the query failed. When there is no result at all, the error now says what the database said.
+**New: writing**
+- **`insert … on conflict`** (`do nothing` and `do update set … where …`) in every database that has transactions, with the same SQL: PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server, Db2, Sybase and others over JDBC. `on duplicate key update` works too. The conflict is that of the primary key.
+- **`returning`** after INSERT, UPDATE and DELETE, with any expression over the columns of the table. In JDBC, `executeQuery` gives the rows. If the list has an error, nothing is saved.
+
+**New: JSON and lists**
+- **The operators of PostgreSQL over the JSON of any database**: `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|` and `?&`. In a `PreparedStatement`, `??` is the operator `?`.
+- **Lists that arrive as text**, as those of PostgreSQL, ClickHouse and JSON columns: `x = any(list)`, `x > all(list)`, `list[1]`, `@>`, `<@`, `&&`, `cardinality`, `array_length` and `unnest`.
 
 **Faster**
-- **`x < any (select …)` and `> all (select …)`** compare with the smallest or the largest value, and not with every row.
+- **`in (select …)` inside an aggregation or a join condition**, when the subquery repeats the same few values many times.
 
-The random tests now also cover times, enums, JSON and lists, subqueries as values, `any` and `all`, `using` and `natural`, and windows with `range` and `groups`. A new test cuts the network in the middle of a result: it is always an error, and never fewer rows.
+**Tests**: all of this is in the random queries and changes, compared with PostgreSQL. New ones change the same rows from several connections at once, and cut the network in the middle of a change: it is saved whole or not at all. Oracle, SQL Server, Db2 and Sybase now run more than twice as many random queries, also over large tables.
 
 The [README](https://github.com/Ferrugem-de-Minas/trevo#readme) explains each part.

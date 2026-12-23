@@ -154,6 +154,8 @@ async fn a_source_is_read_only_until_told_otherwise() {
         "delete from crm.clientes",
         "update vendas.pedidos set total = 0",
         "insert into metas.metas (cliente_id) values (1)",
+        "insert into vendas.pedidos (id) values (1) on conflict (id) do update set total = 0",
+        "delete from vendas.pedidos where id = 1 returning id",
         "EXECUTE ON eventos truncate table acessos",
         "execute on vendas drop table pedidos",
     ] {
@@ -161,7 +163,7 @@ async fn a_source_is_read_only_until_told_otherwise() {
         assert!(e.contains("is read-only; to allow changes, set writable = true"), "{sql}: {e}");
     }
     let Some(e) = writable().await else { return };
-    let failure = error(&e, "insert into vendas.pedidos (id) values (1) on conflict do nothing").await;
+    let failure = error(&e, "insert or replace into vendas.pedidos (id) values (1)").await;
     assert!(failure.contains("EXECUTE ON"), "{failure}");
     let failure = error(&e, "create table vendas.x (id int)").await;
     assert!(failure.contains("DDL not supported"), "{failure}");
@@ -308,4 +310,101 @@ async fn a_boolean_in_a_number() {
     assert!(change(&e, "update vendas.marcas set ok = 'x' where id = 12").await.is_err());
     assert_eq!(rows(&e, shown).await, ["1|1|a", "2|∅|b", "3|0|∅", "4|0|e", "5|1|d", "11|1|c", "12|7|c"]);
     native(&e, "vendas", &["drop table marcas"]).await;
+}
+
+async fn returned(e: &Engine, sql: &str) -> Result<Vec<String>, String> {
+    match e.run(sql, vec![], None).await? {
+        Outcome::Rows(rows) => {
+            let batches: Result<Vec<_>, _> = futures::StreamExt::collect::<Vec<_>>(rows).await.into_iter().collect();
+            Ok(common::text(&batches.map_err(|e| e.to_string())?))
+        }
+        Outcome::Changed(n) => panic!("{sql} gave no rows, and changed {n}"),
+    }
+}
+
+/// The same in every database, also in those that write it in another way or can't.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_conflict_and_returning() {
+    let Some(e) = tables("conflito").await else { return };
+    for (s, ..) in TABLES {
+        let t = format!("{s}.conflito");
+        let start = format!("insert into {t} (id, n, t) values (1, 10, 'a'), (2, 20, 'b')");
+        if s == "eventos" {
+            // Without a key, there is no conflict to find.
+            let failure = error(&e, &format!("{start} on conflict do nothing")).await;
+            assert!(failure.contains("no primary key"), "{failure}");
+            continue;
+        }
+        let shown = format!("select id, cast(n as double), t, padrao from {t} order by id");
+        assert_eq!(returned(&e, &format!("{start} returning id, padrao")).await, Ok(vec!["1|sim".into(), "2|sim".into()]), "{s}");
+        // Only what isn't there, and the first of those that repeat.
+        let sql = format!("insert into {t} (id, n) values (2, 0), (3, 30), (3, 31) on conflict (id) do nothing");
+        assert_eq!(change(&e, &sql).await, Ok(1), "{s}");
+        assert_eq!(rows(&e, &shown).await, ["1|10.0|a|sim", "2|20.0|b|sim", "3|30.0|∅|sim"], "{s}");
+        // The old value, the new one, and one from another database.
+        let sql = format!(
+            "insert into {t} as x (id, n, t) values (2, 5, 'novo'), (4, 40, 'd') \
+             on conflict (id) do update set n = x.n + excluded.n, t = (select nome from crm.clientes where id = excluded.id) \
+             returning x.id, cast(n as double) * 2 as dobro, t"
+        );
+        let mut got = returned(&e, &sql).await.unwrap_or_else(|e| panic!("{s}: {e}"));
+        got.sort();
+        assert_eq!(got, ["2|50.0|ana", "4|80.0|d"], "{s}");
+        // Those that the condition leaves out don't count.
+        let sql = format!(
+            "insert into {t} (id, n) select id, 1 from {t} on conflict (id) do update set n = excluded.n where conflito.n > 25"
+        );
+        assert_eq!(change(&e, &sql).await, Ok(2), "{s}");
+        let sql = format!("insert into {t} (id, n) values (1, 7), (5, 50) on duplicate key update n = n + values(n)");
+        assert_eq!(change(&e, &sql).await, Ok(2), "{s}");
+        assert_eq!(
+            rows(&e, &shown).await,
+            ["1|17.0|a|sim", "2|25.0|ana|sim", "3|1.0|∅|sim", "4|1.0|d|sim", "5|50.0|∅|sim"],
+            "{s}"
+        );
+        let sql = format!("update {t} set n = n + 1, id = id + 10 where id > 3 returning id, cast(n as double)");
+        let mut got = returned(&e, &sql).await.unwrap_or_else(|e| panic!("{s}: {e}"));
+        got.sort();
+        assert_eq!(got, ["14|2.0", "15|51.0"], "{s}");
+        let mut got = returned(&e, &format!("delete from {t} where id > 2 returning id, upper(t)")).await.unwrap();
+        got.sort();
+        assert_eq!(got, ["14|D", "15|∅", "3|∅"], "{s}");
+        assert_eq!(returned(&e, &format!("delete from {t} where id > 2 returning *")).await, Ok(vec![]), "{s}");
+        assert_eq!(rows(&e, &format!("select id from {t} order by id")).await, ["1", "2"], "{s}");
+        // An error leaves everything as it was.
+        for (sql, expected) in [
+            ("insert into {t} (id, n) values (1, 1), (1, 2) on conflict (id) do update set n = excluded.n", "same row twice"),
+            ("insert into {t} (id, n) values (9, 1) on conflict (n) do nothing", "primary key"),
+            ("insert into {t} (id, n) values (9, 1) on conflict (id) do update set n = excluded.t", "excluded.t"),
+            ("insert into {t} (id, n) values (9, 1), (1, 5) returning id", ""),
+            ("insert into {t} (id, n) values (9, 1) returning 1 / (id - 9)", ""),
+            ("update {t} set n = 1 from (values (1)) v(x) where id = v.x returning *", "write the columns"),
+        ] {
+            let sql = sql.replace("{t}", &t);
+            let failure = error(&e, &sql).await;
+            assert!(failure.contains(expected), "{s}: {failure}");
+            assert_eq!(rows(&e, &format!("select id from {t} order by id")).await, ["1", "2"], "{sql}");
+        }
+    }
+}
+
+/// The key that the database chooses is known only after the INSERT.
+#[tokio::test(flavor = "multi_thread")]
+async fn returning_a_key_that_the_database_chose() {
+    let Some(e) = writable().await else { return };
+    for (s, kind) in [
+        ("vendas", "int generated by default as identity primary key"),
+        ("crm", "int auto_increment primary key"),
+        ("crm_maria", "int auto_increment primary key"),
+        ("metas", "integer primary key autoincrement"),
+    ] {
+        native(&e, s, &["drop table if exists gerada", &format!("create table gerada (id {kind}, t varchar(20))")]).await;
+        let sql = format!("insert into {s}.gerada (t) values ('a'), ('b') returning id, t");
+        assert_eq!(returned(&e, &sql).await, Ok(vec!["1|a".into(), "2|b".into()]), "{s}");
+        let sql = format!("insert into {s}.gerada (id, t) values (7, 'c'), (null, 'd') returning t, id > 7");
+        if s != "vendas" {
+            assert_eq!(returned(&e, &sql).await.map(|r| r.len()), Ok(2), "{s}");
+        }
+        native(&e, s, &["drop table gerada"]).await;
+    }
 }

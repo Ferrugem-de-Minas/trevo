@@ -23,6 +23,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::cache::{self, Cache, Kept};
 use super::catalog::{Catalogs, Member, Members, RemoteFunction, HOME};
+use super::changes::{self, Done};
 use super::coalesce;
 use super::estimates::{self, Step};
 use super::external::{self, External};
@@ -36,6 +37,8 @@ use super::memory::Memory;
 use super::merged::Merged;
 use super::names::Names;
 use super::native::Native;
+use super::nested;
+use super::overflow;
 use super::ports::{Connect, Definition, Settings, Source, SourceSettings};
 use super::rewrites::Rewrites;
 use super::syntax;
@@ -43,12 +46,22 @@ use super::writes;
 
 const ONLY_QUERIES: &str = "this statement changes data, and only queries are allowed here";
 
+/// What a statement may do.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Allow {
+    #[default]
+    Everything,
+    /// Queries, and changes with RETURNING.
+    Rows,
+    Queries,
+}
+
 /// How to run one statement.
 #[derive(Default)]
 pub struct Options {
     pub params: Vec<ScalarValue>,
     pub max_rows: Option<usize>,
-    pub only_queries: bool,
+    pub allow: Allow,
     /// Instead of what the configuration says.
     pub run_at_source: Option<bool>,
     /// Keeps the plan, for whoever wants to know how far it is.
@@ -163,7 +176,8 @@ impl Engine {
             .with_config(session)
             .with_runtime_env(runtime)
             .with_catalog_list(Arc::new(Catalogs(members.clone())))
-            .with_default_features();
+            .with_default_features()
+            .with_query_planner(Arc::new(overflow::Careful));
         let mut state = state;
         state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(syntax::Plus));
         let mut rules = Analyzer::new().rules;
@@ -172,6 +186,7 @@ impl Engine {
         let ctx = SessionContext::new_with_state(state.with_analyzer_rules(rules).build());
         ctx.register_udf(coalesce::function());
         ctx.register_udf(super::moments::function());
+        nested::functions().for_each(|f| ctx.register_udf(f));
         ctx.register_udaf(super::texts::function());
         // The name that most databases give to it.
         let variance = datafusion::functions_aggregate::variance::var_samp_udaf();
@@ -307,7 +322,7 @@ impl Engine {
             return self.set(&name, &value).map(|()| Outcome::Changed(0));
         }
         if let Some((name, native)) = execute_on(sql) {
-            if options.only_queries {
+            if options.allow != Allow::Everything {
                 return Err(ONLY_QUERIES.into());
             }
             return self.execute_on(name, native).await.map(Outcome::Changed);
@@ -345,12 +360,13 @@ impl Engine {
         native.check(statement)?;
         syntax::microseconds(statement);
         labels::mark(statement);
+        nested::apply(statement);
         Ok(())
     }
 
     async fn run_statement(&self, sql: &str, mut statement: Statement, how: Options) -> Result<Outcome, DataFusionError> {
         let contexts = self.contexts(&how);
-        let Options { params, max_rows, only_queries, watch, .. } = how;
+        let Options { params, max_rows, allow, watch, .. } = how;
         let options =
             SQLOptions::new().with_allow_ddl(false).with_allow_dml(true).with_allow_copy(false).with_allow_statements(false);
         let named = writes::named_columns(&statement)?;
@@ -358,7 +374,19 @@ impl Engine {
         if !params.is_empty() {
             syntax::typed(&mut statement, &params);
         }
-        if !only_queries {
+        if let Some(extra) = changes::extra(&mut statement)? {
+            if allow == Allow::Queries || (allow == Allow::Rows && !extra.gives_rows()) {
+                return Err(DataFusionError::Plan(ONLY_QUERIES.into()));
+            }
+            let run = changes::Run { ctx: &contexts.usual, members: &self.members, params };
+            let done = run.statement(statement, extra, named).await;
+            self.forget();
+            return Ok(match done? {
+                Done::Changed(count) => Outcome::Changed(count),
+                Done::Rows(rows) => Outcome::Rows(rows),
+            });
+        }
+        if allow == Allow::Everything {
             flags::as_numbers(&contexts.usual.state(), &mut statement).await;
         }
         let mut plan = contexts.usual.state().statement_to_plan(statement).await?;
@@ -372,7 +400,7 @@ impl Engine {
             plan = plan.with_param_values(params)?;
         }
         if let LogicalPlan::Dml(dml) = &plan {
-            if only_queries {
+            if allow != Allow::Everything {
                 return Err(DataFusionError::Plan(ONLY_QUERIES.into()));
             }
             let changed = writes::write(&contexts.usual, dml, named).await;
@@ -513,7 +541,7 @@ impl Engine {
         params: Vec<ScalarValue>,
         max_rows: Option<usize>,
     ) -> Result<SendableRecordBatchStream, String> {
-        match self.perform(sql, Options { params, max_rows, only_queries: true, ..Options::default() }).await? {
+        match self.perform(sql, Options { params, max_rows, allow: Allow::Queries, ..Options::default() }).await? {
             Outcome::Rows(rows) => Ok(rows),
             Outcome::Changed(_) => Err(ONLY_QUERIES.into()),
         }

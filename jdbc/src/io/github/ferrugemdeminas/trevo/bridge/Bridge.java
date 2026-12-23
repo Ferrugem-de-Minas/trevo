@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class Bridge {
     private static final int OPEN = 1, TABLES = 2, DESCRIBE = 3, QUERY = 4, FETCH = 5, CLOSE = 6, BEGIN = 7, EXECUTE = 8, COMMIT = 9, DISCARD = 10,
-            CALL = 11;
+            CALL = 11, READ = 12;
 
     private final Map<Integer, Database> databases = new ConcurrentHashMap<>();
     private final Map<Integer, Rows> rows = new ConcurrentHashMap<>();
@@ -135,6 +135,11 @@ public final class Bridge {
             case EXECUTE:
                 out.writeLong(transactions.get(in.readInt()).execute(text(in)));
                 break;
+            case READ: {
+                Rows found = transactions.get(in.readInt()).read(in);
+                rows.put(in.readInt(), found);
+                break;
+            }
             case COMMIT:
                 transactions.remove(in.readInt()).commit();
                 break;

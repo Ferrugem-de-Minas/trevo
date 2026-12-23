@@ -114,6 +114,9 @@ select c.nome, sum(p.total) from crm.clientes c join vendas.pedidos p on p.clien
 
 update metas.resumo set total = 0 where cliente in (select nome from crm.clientes where vip = 0);
 
+insert into metas.resumo (cliente, total) values ('Ana', 10)
+on conflict (cliente) do update set total = resumo.total + excluded.total returning cliente, total;
+
 execute on metas create index por_cliente on resumo (cliente);
 ```
 
@@ -121,6 +124,11 @@ execute on metas create index por_cliente on resumo (cliente);
   entre comandos, então um `rollback()` depois de uma alteração é um erro e não desfaz nada.
 - Quando a condição precisa de dados de outro banco, o Trevo altera as linhas pela chave primária. Se alguma delas
   mudou nesse meio-tempo, o comando falha e nada é gravado.
+- **`on conflict` e `returning` funcionam em todo banco que tem transações**, também nos que não têm esses comandos, como Oracle e SQL
+  Server. O Trevo faz isso pela chave primária: a tabela precisa ter uma, e o `on conflict` não aceita outras colunas. `on duplicate key update`
+  também funciona. Se outra conexão inserir a mesma chave no mesmo instante, o comando falha e nada é gravado: rode de novo.
+- `returning` devolve colunas da tabela alterada, e não as do `update … from`. Quando é o banco que escolhe a chave da linha nova,
+  funciona no PostgreSQL, MySQL, MariaDB, SQLite, SQL Server e Db2. No JDBC, use `executeQuery` ou `execute`.
 - `execute on fonte …` manda o comando como está, no SQL daquele banco.
 - O ClickHouse não tem transações: um INSERT que falha no meio deixa o que já foi enviado. UPDATE e DELETE precisam de uma
   condição que o ClickHouse consiga conferir sozinho.
@@ -245,7 +253,10 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
   `tables_file = "/home/ana/.cache/tabelas.json"`, no começo do arquivo, elas ficam guardadas ali e a próxima conexão abre sem perguntar aos bancos.
 - O Trevo usa até 1 GB de memória. Um join que precisa de mais vai para o disco, o que é mais lento; mude o limite com
   `memory_limit_mb = 4096` no começo do `trevo.toml`.
-- Tipos sem equivalente (JSON, arrays, enums, intervalos…) chegam como texto.
+- Tipos sem equivalente (JSON, arrays, enums, intervalos…) chegam como texto. Um enum é comparado e ordenado como texto, não na ordem em que foi declarado.
+- Os operadores de JSON do PostgreSQL funcionam sobre esses textos, de qualquer banco: `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|` e `?&`. Os de
+  listas também: `x = any(lista)`, `lista[1]` (que dá texto), `@>`, `<@`, `&&`, `cardinality(lista)` e `unnest(lista)`. Quem calcula é o Trevo, então as linhas
+  vêm até ele. Em um `PreparedStatement` do JDBC, escreva `??` para o operador `?`.
 - A média e a divisão de `numeric` têm 4 casas decimais a mais que os valores, com arredondamento. `cast(2.7 as int)` dá 2; para dar 3, use `round`.
 - `numeric` sem precisão declarada é arredondado para 20 casas decimais. O `DateTime64` do ClickHouse mantém microssegundos.
 - O `TIME` do MySQL vai até 838 horas, então chega como texto. A data `0000-00-00` chega como NULL. O ClickHouse guarda datas de 1900 a 2299 (os tipos `Date` e `DateTime`, menos), e gravar outra é um erro.

@@ -2,6 +2,7 @@
 
 mod cache;
 pub mod catalog;
+pub mod changes;
 mod coalesce;
 mod correlated;
 pub mod engine;
@@ -20,6 +21,8 @@ mod merged;
 pub mod moments;
 mod names;
 mod native;
+mod nested;
+mod overflow;
 pub mod ports;
 mod readings;
 mod rewrites;

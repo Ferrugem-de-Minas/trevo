@@ -13,6 +13,7 @@ mod servicenow;
 mod splunk;
 mod sqlite;
 
+use datafusion::arrow::array::RecordBatch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -215,6 +216,19 @@ macro_rules! transaction {
         impl Writer for Transaction<$conn> {
             async fn execute(&mut self, sql: &str) -> Result<u64, String> {
                 Ok(self.0.execute(sql).await.map_err(sql_error)?.rows_affected())
+            }
+
+            async fn read(&mut self, sql: &str, columns: &[Column]) -> Result<Vec<RecordBatch>, String> {
+                let mut rows = sqlx::query(sql).persistent(false).fetch(&mut self.0);
+                let (mut done, mut batch) = (vec![], BatchBuilder::new(columns));
+                while let Some(row) = futures::StreamExt::next(&mut rows).await {
+                    batch.push(&row.map_err(sql_error)?)?;
+                    if batch.rows == BATCH_ROWS {
+                        done.push(batch.finish()?);
+                    }
+                }
+                done.push(batch.finish()?);
+                Ok(done)
             }
 
             async fn commit(mut self: Box<Self>) -> Result<(), String> {

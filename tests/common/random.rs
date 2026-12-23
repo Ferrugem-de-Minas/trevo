@@ -401,8 +401,18 @@ const UUIDS: [&str; 3] =
     ["0b8a3f0e-1111-4222-8333-444455556666", "0b8a3f0e-1111-4222-8333-444455556667", "ffffffff-1111-4222-8333-444455556666"];
 const CLOCKS: [&str; 6] = ["00:00:00", "23:59:59.999999", "12:00:00", "12:00:00.5", "00:30:00", "13:14:15.123456"];
 const STATES: [&str; 3] = ["aberto", "pago", "Zé"];
-const JSONS: [&str; 5] = ["{\"a\": 1}", "[1, 2]", "null", "{}", "\"x\""];
-const LISTS: [&str; 4] = ["1, 2", "", "7", "-1, 0, 1"];
+const JSONS: [&str; 9] = [
+    "{\"a\": 1}",
+    "[1, 2]",
+    "null",
+    "{}",
+    "\"x\"",
+    "{\"a\": {\"b\": [1, null]}, \"c\": \"x\"}",
+    "[\"a\", 2.5, {\"a\": 1}]",
+    "{\"a\": null, \"b\": true}",
+    "[[1, 2], []]",
+];
+const LISTS: [&str; 5] = ["1, 2", "", "7", "-1, 0, 1", "2, 2, 1"];
 const BYTES: [&str; 4] = ["00ff", "61", "", "5c27"];
 
 /// The rows of a small table, full of what the databases disagree about.
@@ -537,7 +547,12 @@ pub fn inserts(source: &str, table: &str, rows: &[Vec<Cell>]) -> Vec<String> {
     let chunk = |rows: &[Vec<Cell>]| {
         format!("insert into {table} ({}) values {}", columns(), rows.iter().map(line).collect::<Vec<_>>().join(","))
     };
-    rows.chunks(if matches!(source, "ora" | "sy") { 1 } else { 1000 }).map(chunk).collect()
+    let most = match source {
+        "ora" | "sy" => 1,
+        "d2" | "ms" => 200,
+        _ => 1000,
+    };
+    rows.chunks(most).map(chunk).collect()
 }
 
 /// A query with its constants apart.
@@ -565,6 +580,10 @@ impl Query {
             }
         }
         out
+    }
+
+    pub fn gives_rows(&self) -> bool {
+        self.sql.contains(" returning ")
     }
 
     pub fn text(&self) -> String {
@@ -704,6 +723,34 @@ impl<'a> Writer<'a> {
         (self.column(from, kind), kind)
     }
 
+    /// Texts here, and `jsonb` and arrays for the judge.
+    fn json(&mut self, from: &[Alias]) -> String {
+        let alias = &from[self.dice.below(from.len())];
+        format!("{}/*::jsonb*/", self.named(alias, "js"))
+    }
+
+    fn list(&mut self, from: &[Alias]) -> String {
+        let alias = &from[self.dice.below(from.len())];
+        format!("/*translate(*/{}/*, '[]', '{{}}')::int[]*/", self.named(alias, "ar"))
+    }
+
+    fn nested(&mut self, from: &[Alias]) -> String {
+        let (op, all) = (self.dice.of(&["=", "<>", "<", ">="]), self.dice.of(&["any", "all"]));
+        match self.dice.below(8) {
+            0 => {
+                let other = self.dice.of(&["{\"a\": 1}", "[1]", "{}", "{\"a\": {}}", "1", "[[2]]", "\"x\"", "{\"a\": null}"]);
+                format!("{} @> '{other}'/*::jsonb*/", self.json(from))
+            }
+            1 => format!("{} <@ {}", self.json(from), self.json(from)),
+            2 => format!("{} ? '{}'", self.json(from), self.dice.of(&["a", "x", "b", "1"])),
+            3 => format!("{} {} array['a', 'b']", self.json(from), self.dice.of(&["?|", "?&"])),
+            4 => format!("{} {} {}", self.list(from), self.dice.of(&["@>", "<@", "&&"]), self.list(from)),
+            5 => format!("{} {} '{{1,2}}'", self.list(from), self.dice.of(&["@>", "<@", "&&"])),
+            6 => format!("{} {op} {all}({})", self.column(from, Int), self.list(from)),
+            _ => format!("{} {op} {all}({})", self.column(from, Decimal), self.list(from)),
+        }
+    }
+
     fn id(&mut self, from: &[Alias]) -> String {
         format!("{}.id", from[self.dice.below(from.len())].name)
     }
@@ -727,6 +774,25 @@ impl<'a> Writer<'a> {
         }
         if self.dice.chance(8) {
             return self.scalar(from, kind);
+        }
+        if kind == Text && self.dice.chance(20) {
+            let js = self.json(from);
+            return match self.dice.below(5) {
+                0 => format!("({js} ->> '{}')", self.dice.of(&["a", "b", "z"])),
+                1 => format!("({js} -> 'a')/*::text*/"),
+                2 => format!("({js} -> {})/*::text*/", self.dice.of(&["0", "1", "-1"])),
+                3 => format!("({js} -> 'a' ->> 'b')"),
+                _ => format!("({js} #>> '{}')", self.dice.of(&["{a,b}", "{a,b,0}", "{0,0}", "{2,a}", "{}"])),
+            };
+        }
+        if kind == Int && self.dice.chance(12) {
+            let ar = self.list(from);
+            return match self.dice.below(3) {
+                0 => format!("cardinality({ar})"),
+                1 => format!("array_length({ar}, 1)"),
+                // It is a text here.
+                _ => format!("cast(({ar})[{}] as int)", 1 + self.dice.below(3)),
+            };
         }
         let id = self.id(from);
         let e = self.expression(from, kind, depth - 1);
@@ -839,6 +905,9 @@ impl<'a> Writer<'a> {
                 1 => format!("({a} or {b})"),
                 _ => format!("not ({a})"),
             };
+        }
+        if self.dice.chance(8) {
+            return format!("({})", self.nested(from));
         }
         let kinds = [Int, Int, Decimal, Float, Text, Text, Date, Time, Zoned, Bool, Bytes, Clock];
         let kind = kinds[self.dice.below(kinds.len())];
@@ -1310,10 +1379,49 @@ impl<'a> Writer<'a> {
 
     /// INSERT, UPDATE or DELETE in the table `target` of a shape. `fresh` is an id not yet used.
     pub fn change(&mut self, shape: usize, target: &str, fresh: usize) -> Query {
+        let (sql, alias) = self.plain_change(shape, target, fresh);
+        // Only a key finds the row again.
+        if self.shapes[shape].name == "ch" || !self.dice.chance(35) {
+            return self.finish(sql, false);
+        }
+        let own = [Alias { name: alias.clone(), raw: Some(shape) }];
+        let list = (0..1 + self.dice.below(3)).map(|_| {
+            let kind = COLUMNS[self.dice.below(COLUMNS.len())].1;
+            self.expression(&own, kind, 1)
+        });
+        let list: Vec<String> = list.collect();
+        self.finish(format!("{sql} returning {alias}.id, {}", list.join(", ")), false)
+    }
+
+    /// What to do with the rows that are already there.
+    fn conflict(&mut self, shape: usize, target: &str, picked: &[(&'static str, Kind)]) -> String {
+        if self.dice.chance(30) {
+            return self.dice.of(&[" on conflict do nothing", " on conflict (id) do nothing"]).into();
+        }
+        let own = [Alias { name: target.into(), raw: Some(shape) }];
+        let set: Vec<String> = picked
+            .iter()
+            .take(3)
+            .map(|(name, k)| match (self.dice.below(4), k) {
+                (0, _) => format!("{name} = {}", self.expression(&own, *k, 1)),
+                (1, _) => format!("{name} = coalesce({}, excluded.{name})", self.named(&own[0], name)),
+                (2, Int) => format!("{name} = {target}.k + excluded.{name}"),
+                _ => format!("{name} = excluded.{name}"),
+            })
+            .collect();
+        let only = match self.dice.chance(40) {
+            true => format!(" where {}", self.condition(&own, 1)),
+            false => String::new(),
+        };
+        format!(" on conflict (id) do update set {}{only}", set.join(", "))
+    }
+
+    /// The statement, and how it calls its table.
+    fn plain_change(&mut self, shape: usize, target: &str, fresh: usize) -> (String, String) {
         let table = format!("{}.{target}", self.shapes[shape].name);
         // Without a primary key, the same id could come twice.
         let keyless = self.shapes[shape].name == "ch";
-        let picked: Vec<(&str, Kind)> = COLUMNS[1..]
+        let picked: Vec<(&'static str, Kind)> = COLUMNS[1..]
             .iter()
             .filter(|c| !matches!(c.0, "gid" | "en" | "js" | "ar"))
             .copied()
@@ -1321,9 +1429,17 @@ impl<'a> Writer<'a> {
             .collect();
         let picked = if picked.is_empty() { vec![("txt", Text), ("amt", Decimal)] } else { picked };
         let names = picked.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
+        let upsert = !keyless && self.dice.chance(45);
         match self.dice.below(10) {
             0 | 1 => {
-                let first = if keyless || self.dice.chance(85) { fresh } else { 1 + self.dice.below(20) };
+                let first = if upsert {
+                    1 + self.dice.below(30)
+                } else if keyless || self.dice.chance(85) {
+                    fresh
+                } else {
+                    1 + self.dice.below(20)
+                };
+                let end = if upsert { self.conflict(shape, target, &picked) } else { String::new() };
                 let rows: Vec<String> = (0..1 + self.dice.below(4))
                     .map(|i| {
                         let cells: Vec<String> = picked
@@ -1333,16 +1449,21 @@ impl<'a> Writer<'a> {
                         format!("({}, {})", first + i, cells.join(", "))
                     })
                     .collect();
-                self.finish(format!("insert into {table} (id, {names}) values {}", rows.join(", ")), false)
+                (format!("insert into {table} (id, {names}) values {}{end}", rows.join(", ")), target.into())
             }
             2..=4 => {
                 let (from, x) = self.table("x");
-                let first = if keyless || self.dice.chance(85) { fresh } else { self.dice.below(20) };
+                let first = if upsert || !(keyless || self.dice.chance(85)) { self.dice.below(20) } else { fresh };
                 let cells: Vec<String> = picked.iter().map(|(_, k)| self.expression(std::slice::from_ref(&x), *k, 1)).collect();
                 let only = if self.dice.chance(60) { format!(" where {}", self.condition(&[x], 1)) } else { String::new() };
-                let sql =
-                    format!("insert into {table} (id, {names}) select x.id + {first}, {} from {from} x{only}", cells.join(", "));
-                self.finish(sql, false)
+                // `on` would be the one of a join.
+                let only = if only.is_empty() { " where true".into() } else { only };
+                let end = if upsert { self.conflict(shape, target, &picked) } else { String::new() };
+                let sql = format!(
+                    "insert into {table} (id, {names}) select x.id + {first}, {} from {from} x{only}{end}",
+                    cells.join(", ")
+                );
+                (sql, target.into())
             }
             5..=7 => {
                 let own = Alias { name: "o".into(), raw: Some(shape) };
@@ -1367,12 +1488,12 @@ impl<'a> Writer<'a> {
                     let word = if only.is_empty() { "where" } else { "and" };
                     let _ = write!(only, " {word} {}", self.condition(&known, 1));
                 }
-                self.finish(format!("update {table} as o set {}{from}{only}", set.join(", ")), false)
+                (format!("update {table} as o set {}{from}{only}", set.join(", ")), "o".into())
             }
             _ => {
                 let own = Alias { name: target.into(), raw: Some(shape) };
                 let only = self.condition(&[own], 1);
-                self.finish(format!("delete from {table} where {only}"), false)
+                (format!("delete from {table} where {only}"), target.into())
             }
         }
     }

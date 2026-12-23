@@ -65,6 +65,7 @@ public class DriverTest {
                 equal(true, c.isReadOnly());
                 fails("read-only", () -> c.createStatement().executeUpdate("delete from vendas.vazia"));
                 fails("only queries", () -> c.createStatement().executeQuery("delete from vendas.vazia"));
+                fails("read-only", () -> c.createStatement().executeQuery("delete from vendas.vazia returning id"));
             });
             test("session", () -> session(c));
             test("sources at run time", () -> sources(c));
@@ -570,8 +571,25 @@ public class DriverTest {
             equal(1, s.executeUpdate("delete from a.t where id = 4"));
             c.commit();
             c.rollback();
+            String upsert = "insert into a.t (id, nome) values (?, 'novo') on conflict (id) do update set nome = excluded.nome returning id, nome";
+            try (PreparedStatement q = c.prepareStatement(upsert)) {
+                q.setInt(1, 90);
+                equal("90|novo", rows(q.executeQuery(), "id", "nome"));
+                // It is a change, although it gives rows.
+                fails("nothing to undo", c::rollback);
+                fails("use executeQuery", q::executeUpdate);
+            }
+            equal(true, s.execute("delete from a.t where id = 90 returning nome"));
+            equal("novo", rows(s.getResultSet(), "nome"));
+            c.commit();
+            // The operator ? of JSON is written twice, because one is a parameter.
+            try (PreparedStatement q = c.prepareStatement("select '{\"a\": 1}' ?? ? as x, '?' as y")) {
+                q.setString(1, "a");
+                equal("true|?", rows(q.executeQuery(), "x", "y"));
+            }
             c.setReadOnly(true);
             fails("only queries", () -> s.executeUpdate("delete from a.t"));
+            fails("only queries", () -> s.executeQuery("delete from a.t returning id"));
             fails("only queries", () -> s.executeUpdate("execute on a drop table t"));
             equal("2", rows(s.executeQuery("select count(*) n from a.t"), "n"));
         } finally {
