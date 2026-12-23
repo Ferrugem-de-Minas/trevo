@@ -341,13 +341,15 @@ async fn splunk() {
     for _ in 0..60 {
         // The columns come from the events, so the first ones have to be there.
         let _ = e.refresh("logs").await;
-        found = common::run(&e, &all, vec![]).await.map(|b| common::text(&b)).unwrap_or_default();
+        found = common::run(&e, &all, vec![]).await.map(|b| common::text(&b)).unwrap_or_else(|e| vec![e.to_string()]);
         if found == ["300"] {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    assert_eq!(found, ["300"]);
+    let native =
+        common::run(&e, "select * from remote('logs', 'search index=main | head 2')", vec![]).await.map(|b| common::text(&b));
+    assert_eq!(found, ["300"], "{:?} {native:?}", e.members.all()[0].tables);
     let of =
         |rest: &str| format!("select n, status, uri from logs.main where corrida = '{run}' and {rest} order by cast(n as int)");
     assert_eq!(rows(&e, &of("uri = '/a b/7'")).await, ["7|404|/a b/7"]);

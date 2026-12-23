@@ -171,7 +171,8 @@ impl Source for Splunk {
             let name = e["name"].as_str()?;
             let count = &e["content"]["totalEventCount"];
             let rows = count.as_u64().or_else(|| count.as_str()?.parse().ok());
-            (!name.starts_with('_') && rows != Some(0)).then(|| (name.to_string(), rows))
+            // The count arrives late, so an index that says 0 may already have events.
+            (!name.starts_with('_')).then(|| (name.to_string(), rows.filter(|n| *n > 0)))
         });
         // A few at a time: a user of Splunk has a limit of simultaneous searches.
         let reading = indexes.map(|(name, rows)| async move {
@@ -181,7 +182,8 @@ impl Source for Splunk {
             Ok::<_, String>(Table { schema, name, relation: Some(relation), is_view: false, rows, columns })
         });
         let tables: Vec<_> = futures::stream::iter(reading.collect::<Vec<_>>()).buffered(3).collect().await;
-        tables.into_iter().collect()
+        // Every event has more than its time, so the ones without anything else are empty.
+        tables.into_iter().filter(|t| t.as_ref().map_or(true, |t| t.columns.len() > 1)).collect()
     }
 
     async fn describe(&self, query: &str) -> Result<Vec<Column>, String> {

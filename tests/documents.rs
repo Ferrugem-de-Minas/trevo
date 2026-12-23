@@ -115,6 +115,8 @@ async fn splunk() {
     let (port, requests) = server(|request| {
         let body = if request.starts_with("GET /services/data/indexes") {
             r#"{"entry": [{"name": "web", "content": {"totalEventCount": "3"}}, {"name": "_internal", "content": {}}, {"name": "vazio", "content": {"totalEventCount": 0}}]}"#
+        } else if request.contains("vazio") {
+            ""
         } else if request.contains("quebra") {
             "{\"preview\":false,\"result\":{\"a\":\"1\"}}\n{\"messages\":[{\"type\":\"FATAL\",\"text\":\"Unknown search command\"}]}"
         } else {
@@ -148,6 +150,7 @@ async fn splunk() {
     }
     assert_eq!(rows(&e, "select count(*) from logs.web where status = 'ok'").await, ["0"]);
     assert_eq!(rows(&e, "select count(*) from logs.web").await, ["3"]);
+    assert_eq!(e.members.all()[0].tables.as_ref().unwrap().len(), 1);
     let failure = error(&e, "select * from remote('logs', 'index=web | quebra')").await;
     assert_eq!(failure, "source logs: Unknown search command");
 }

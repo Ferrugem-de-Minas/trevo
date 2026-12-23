@@ -77,7 +77,7 @@ final class Database {
                 kept = idle.pollLast();
             }
             if (kept == null) break;
-            if (kept.isValid(5)) return kept;
+            if (alive(kept)) return kept;
             quietly(kept);
         }
         Properties copy = new Properties();
@@ -85,6 +85,21 @@ final class Database {
         Connection fresh = driver.connect(url, copy);
         if (fresh == null) throw new SQLException("the driver doesn't accept this URL");
         return fresh;
+    }
+
+    private static boolean alive(Connection connection) throws SQLException {
+        try {
+            return connection.isValid(5);
+        } catch (LinkageError e) {
+            // Older than JDBC 4. The ones that are, such as jTDS, talk to databases that take this.
+            try (Statement statement = connection.createStatement()) {
+                statement.setQueryTimeout(5);
+                statement.execute("select 1");
+                return true;
+            } catch (SQLException failure) {
+                return false;
+            }
+        }
     }
 
     /** A connection inside a transaction, which for a reader is only a precaution. */
@@ -154,7 +169,9 @@ final class Database {
         }
     }
 
-    private static String home(Connection connection) throws SQLException {
+    private String home(Connection connection) throws SQLException {
+        // Its drivers only know the database, which has the tables of everybody in this schema.
+        if (url.startsWith("jdbc:jtds:sybase:") || url.startsWith("jdbc:sybase:")) return "dbo";
         String schema = null;
         try {
             schema = connection.getSchema();

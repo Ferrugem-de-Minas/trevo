@@ -27,11 +27,8 @@ services:
   sybase:
     image: datagrip/sybase:16.0
     ports: ["127.0.0.1:56050:5000"]
-    volumes: ["./fixtures/sybase.sql:/sybase.sql:ro"]
-    healthcheck:
-      test: ["CMD-SHELL", "bash -c '. /opt/sybase/SYBASE.sh && echo -e \"use testdb\\ngo\" | isql -Usa -PmyPassword -SMYSYBASE | grep -qi msg && exit 1 || exit 0'"]
-      interval: 5s
-      retries: 60
+    volumes: ["./fixtures/sybase.sql:/sybase.sql:ro", "./fixtures/sybase-ready.sh:/ready.sh:ro"]
+    healthcheck: { test: ["CMD", "bash", "/ready.sh"], interval: 5s, timeout: 30s, retries: 90 }
   splunk:
     image: splunk/splunk:10.4.6
     environment: { SPLUNK_START_ARGS: --accept-license, SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com, SPLUNK_PASSWORD: Trevo-2026 }
