@@ -135,7 +135,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: macos-latest, targets: "macos-arm64=aarch64-apple-darwin macos-x86_64=x86_64-apple-darwin" }
+          # The ARM machines are the ones missing. An Intel one compiles for both, and tries its own.
+          - { os: macos-15-intel, targets: "macos-arm64=aarch64-apple-darwin macos-x86_64=x86_64-apple-darwin" }
     runs-on: ${{ matrix.os }}
     defaults: *bash
     steps: *compile_and_try
