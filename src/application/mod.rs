@@ -14,6 +14,7 @@ mod filters;
 mod flags;
 mod floats;
 mod functions;
+mod inferred;
 pub mod kept;
 mod labels;
 mod memory;

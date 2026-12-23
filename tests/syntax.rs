@@ -547,3 +547,16 @@ async fn zeros_are_the_same_in_an_order() {
         assert_eq!(rows(&e, &sql).await, expected, "{sql}");
     }
 }
+
+/// A filter that computes something isn't tried over the rows that the join leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_computes_only_its_own_rows() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let from = "from (values (1), (2)) a(id) join (values (2), (9223372036854775807)) b(big) on a.id = b.big";
+    assert_eq!(rows(&e, &format!("select a.id {from} where a.id * 2 is not null")).await, ["2"]);
+    assert_eq!(rows(&e, &format!("select a.id {from} and a.id * 2 > 1")).await, ["2"]);
+    // One that can't fail still goes to both databases.
+    let sql = "select p.id from vendas.pedidos p join crm.clientes c on c.id = p.cliente_id where c.id > 2";
+    let plan = common::sent(&e, sql).await;
+    assert!(plan.matches("> 2").count() >= 2, "{plan}");
+}

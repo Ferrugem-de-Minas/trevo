@@ -14,7 +14,7 @@ use datafusion::execution::disk_manager::DiskManagerBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility};
-use datafusion::optimizer::Analyzer;
+use datafusion::optimizer::{Analyzer, Optimizer};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{execute_stream, ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
@@ -31,6 +31,7 @@ use super::federation::RunAtSource;
 use super::flags;
 use super::floats::Floats;
 use super::functions::Functions;
+use super::inferred::PushDown;
 use super::kept::KeptTable;
 use super::labels;
 use super::memory::Memory;
@@ -182,8 +183,12 @@ impl Engine {
         state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(syntax::Plus));
         let mut rules = Analyzer::new().rules;
         rules.insert(0, Arc::new(Floats));
+        let mut optimizers = Optimizer::new().rules;
+        for rule in optimizers.iter_mut().filter(|rule| rule.name() == "push_down_filter") {
+            *rule = Arc::new(PushDown::default());
+        }
         rules.push(Arc::new(Rewrites));
-        let ctx = SessionContext::new_with_state(state.with_analyzer_rules(rules).build());
+        let ctx = SessionContext::new_with_state(state.with_analyzer_rules(rules).with_optimizer_rules(optimizers).build());
         ctx.register_udf(coalesce::function());
         ctx.register_udf(super::moments::function());
         nested::functions().for_each(|f| ctx.register_udf(f));

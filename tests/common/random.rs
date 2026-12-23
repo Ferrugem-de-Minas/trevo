@@ -616,6 +616,15 @@ struct Alias {
     raw: Option<usize>,
 }
 
+/// The name of a subquery: one like that of the query outside would hide its columns.
+fn inside(from: &[Alias]) -> String {
+    let mut name = "s".to_string();
+    while from.iter().any(|a| a.name == name) {
+        name.push('s');
+    }
+    name
+}
+
 /// Writes queries over some of the shapes.
 pub struct Writer<'a> {
     pub dice: Dice,
@@ -871,29 +880,30 @@ impl<'a> Writer<'a> {
 
     /// A subquery that gives one value.
     fn scalar(&mut self, from: &[Alias], kind: Kind) -> String {
-        let (table, s) = self.table("s");
+        let n = inside(from);
+        let (table, s) = self.table(&n);
         let c = self.column(std::slice::from_ref(&s), kind);
         // One value of each row outside, which has at most one here.
         if self.dice.chance(25) {
             let list = if self.dice.chance(20) { "distinct " } else { "" };
-            return format!("(select {list}{c} from {table} s where s.id = {})", self.id(from));
+            return format!("(select {list}{c} from {table} {n} where {n}.id = {})", self.id(from));
         }
         let small = !self.tables.contains(&"r_l");
         if small && self.dice.chance(20) {
             let (op, down) = (self.dice.of(&["<=", "<", ">=", "<>"]), self.dice.of(&["", " desc"]));
-            return format!("(select {c} from {table} s where s.id {op} {} order by s.id{down} limit 1)", self.id(from));
+            return format!("(select {c} from {table} {n} where {n}.id {op} {} order by {n}.id{down} limit 1)", self.id(from));
         }
         let only = match self.dice.below(if small { 4 } else { 3 }) {
             0 => String::new(),
             1 => format!(" where {}", self.condition(std::slice::from_ref(&s), 0)),
-            2 => format!(" where s.{} = {}", self.dice.of(&["k", "id"]), self.id(from)),
-            _ => format!(" where s.id {} {}", self.dice.of(&["<", "<=", ">", "<>"]), self.id(from)),
+            2 => format!(" where {n}.{} = {}", self.dice.of(&["k", "id"]), self.id(from)),
+            _ => format!(" where {n}.id {} {}", self.dice.of(&["<", "<=", ">", "<>"]), self.id(from)),
         };
         match kind {
-            Int if self.dice.chance(50) => format!("(select count(*) from {table} s{only})"),
+            Int if self.dice.chance(50) => format!("(select count(*) from {table} {n}{only})"),
             // These have no maximum.
-            Bool | Bytes => format!("(select {c} from {table} s where s.id = {})", 1 + self.dice.below(15)),
-            _ => format!("(select {}({c}) from {table} s{only})", self.dice.of(&["min", "max"])),
+            Bool | Bytes => format!("(select {c} from {table} {n} where {n}.id = {})", 1 + self.dice.below(15)),
+            _ => format!("(select {}({c}) from {table} {n}{only})", self.dice.of(&["min", "max"])),
         }
     }
 
@@ -957,7 +967,8 @@ impl<'a> Writer<'a> {
     }
 
     fn subquery(&mut self, from: &[Alias], kind: Kind) -> String {
-        let (table, s) = self.table("s");
+        let n = inside(from);
+        let (table, s) = self.table(&n);
         let s = [s];
         let c = self.column(&s, kind);
         let outer = self.column(from, kind);
@@ -965,18 +976,18 @@ impl<'a> Writer<'a> {
         if self.dice.chance(40) {
             let (a, b) = (self.dice.of(&["k", "id"]), self.dice.of(&["k", "id"]));
             let alias = &from[self.dice.below(from.len())].name;
-            only = format!(" where s.{a} {} {alias}.{b}", self.dice.of(&["=", "<", ">"]));
+            only = format!(" where {n}.{a} {} {alias}.{b}", self.dice.of(&["=", "<", ">"]));
         } else if self.dice.chance(50) {
             only = format!(" where {c} is not null");
         }
         let not = self.dice.of(&["", "not "]);
         if self.dice.chance(25) {
             let op = self.dice.of(&["=", "<>", "<", ">=", ">"]);
-            return format!("{outer} {op} {} (select {c} from {table} s{only})", self.dice.of(&["any", "all"]));
+            return format!("{outer} {op} {} (select {c} from {table} {n}{only})", self.dice.of(&["any", "all"]));
         }
         match self.dice.chance(50) {
-            true => format!("{outer} {not}in (select {c} from {table} s{only})"),
-            false => format!("{not}exists (select 1 from {table} s where {c} = {outer})"),
+            true => format!("{outer} {not}in (select {c} from {table} {n}{only})"),
+            false => format!("{not}exists (select 1 from {table} {n} where {c} = {outer})"),
         }
     }
 
