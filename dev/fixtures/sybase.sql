@@ -13,3 +13,16 @@ go
 grant all on tipos to public
 grant all on notas to public
 go
+create table r_a (id int not null primary key, k int null, big bigint null, amt numeric(12, 3) null, dbl float null, txt varchar(40) null, gid char(36) null,
+  dt date null, ts bigdatetime null, tz bigdatetime null, ok tinyint null, bin varbinary(20) null)
+go
+create table r_b (id int not null primary key, k int null, big bigint null, amt numeric(12, 3) null, dbl float null, txt varchar(40) null, gid char(36) null,
+  dt date null, ts bigdatetime null, tz bigdatetime null, ok tinyint null, bin varbinary(20) null)
+go
+create table r_w (id int not null primary key, k int null, big bigint null, amt numeric(12, 3) null, dbl float null, txt varchar(40) null, gid char(36) null,
+  dt date null, ts bigdatetime null, tz bigdatetime null, ok tinyint null, bin varbinary(20) null)
+go
+grant all on r_a to public
+grant all on r_b to public
+grant all on r_w to public
+go

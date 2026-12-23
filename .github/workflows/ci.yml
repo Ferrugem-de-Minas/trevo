@@ -39,6 +39,8 @@ jobs:
       - run: cargo test --locked
         env:
           TREVO_TEST_DATABASES: "1"
+          # New queries in every run. The same again: TREVO_RANDOM_SEED=... cargo test --test random
+          TREVO_RANDOM_SEED: ${{ github.run_id }}
           TREVO_TEST_ODBC: "1"
           TREVO_JAR: ${{ github.workspace }}/dist/bridge
           TREVO_TEST_DRIVERS: ${{ github.workspace }}/dist/drivers
@@ -60,7 +62,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
-      - run: docker compose -f dev/servers.yml up -d --wait ${{ matrix.databases }}
+      # A PostgreSQL too, that says what is right in the random queries.
+      - run: |
+          docker compose -f dev/servers.yml up -d --wait ${{ matrix.databases }}
+          docker compose -f dev/docker-compose.yml up -d --wait postgres
       - if: ${{ matrix.databases == 'sybase' }}
         run: docker compose -f dev/servers.yml exec -T sybase bash -c '. /opt/sybase/SYBASE.sh && isql -Usa -PmyPassword -SMYSYBASE -i /sybase.sql'
       # Maven Central refuses the machines of GitHub when they ask too much.
@@ -72,6 +77,7 @@ jobs:
       - run: cargo test --locked --test servers -- ${{ matrix.tests }}
         env:
           TREVO_TEST_SERVERS: "1"
+          TREVO_RANDOM_SEED: ${{ github.run_id }}
           TREVO_JAR: ${{ github.workspace }}/dist/bridge
           TREVO_TEST_DRIVERS: ${{ github.workspace }}/dist/drivers
       - if: ${{ failure() }}

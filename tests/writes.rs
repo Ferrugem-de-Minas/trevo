@@ -181,3 +181,55 @@ async fn concurrent_updates_are_never_lost() {
         assert_eq!(rows(&e, &format!("select cast(n as int) from {t}")).await, [done.to_string()], "{s}: {results:?}");
     }
 }
+
+/// A java.sql.Timestamp has the hour of a clock and is an instant. Each column takes the right one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timestamp_of_java_keeps_its_instant() {
+    let Some(e) = writable().await else { return };
+    for (s, zoned) in [("vendas", "timestamptz"), ("crm", "timestamp(6) null")] {
+        native(
+            &e,
+            s,
+            &[
+                "drop table if exists relogio",
+                &format!("create table relogio (id int primary key, ts timestamp(6) null, tz {zoned})"),
+            ],
+        )
+        .await;
+    }
+    native(&e, "crm", &["alter table relogio modify ts datetime(6)"]).await;
+    let e = writable().await.unwrap();
+    // 10:00 in São Paulo.
+    let moment = || trevo::application::moments::parameter(1_772_283_600_000_000, -10800);
+    for t in ["vendas.relogio", "crm.relogio"] {
+        let go = |sql: String, n: usize| {
+            let e = &e;
+            async move {
+                e.run(&sql, (0..n).map(|_| moment()).collect(), None).await.map(|_| ()).unwrap_or_else(|x| panic!("{sql}: {x}"))
+            }
+        };
+        go(format!("insert into {t} (id, ts, tz) values (1, $1, $2), (2, null, null)"), 2).await;
+        go(format!("insert into {t} (id, ts, tz) select 3, $1, $2 from {t} where id = 1 and tz = $1 and ts = $1"), 2).await;
+        go(format!("update {t} set tz = $1, ts = $1 where id = 2"), 1).await;
+        let got = rows(&e, &format!("select cast(ts as varchar), cast(tz as varchar) from {t} order by id")).await;
+        assert_eq!(got, ["2026-02-28T10:00:00|2026-02-28T13:00:00Z"; 3], "{t}");
+        for condition in
+            ["tz = $1", "ts = $1", "tz in ($1)", "ts between $1 and $1", "coalesce(tz, $1) = $1", "$1 in (select tz from {t})"]
+        {
+            let sql = format!("select count(*) from {t} where {}", condition.replace("{t}", t));
+            assert_eq!(common::text(&common::run(&e, &sql, vec![moment()]).await.unwrap()), ["3"], "{sql}");
+        }
+    }
+}
+
+/// Rows that already had the new value count too, as in PostgreSQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_changes_nothing_counts_its_rows() {
+    let Some(e) = tables("iguais").await else { return };
+    for (source, ..) in TABLES.iter().filter(|t| t.0 != "eventos") {
+        let t = format!("{source}.iguais");
+        change(&e, &format!("insert into {t} (id, t) values (1, 'a'), (2, 'b'), (3, null)")).await.unwrap();
+        assert_eq!(change(&e, &format!("update {t} set t = t where id < 3")).await, Ok(2), "{t}");
+        assert_eq!(rows(&e, &format!("select count(t) from {t}")).await, ["2"], "{t}");
+    }
+}

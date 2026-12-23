@@ -4,6 +4,8 @@
 //! itself, and rows disappear from a join. Here the decimal becomes the float,
 //! as in PostgreSQL. A constant is a number that somebody wrote, so it becomes
 //! exactly that decimal.
+//!
+//! A `java.sql.Timestamp` next to a moment with a time zone is decided here too: see `moments`.
 
 use std::sync::Arc;
 
@@ -17,6 +19,8 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{cast, Expr, ExprSchemable, LogicalPlan, Operator, Projection, Union};
 use datafusion::optimizer::AnalyzerRule;
+
+use super::moments::{instant, zoned};
 
 /// Has to run before the types are made equal.
 #[derive(Debug)]
@@ -35,6 +39,21 @@ impl AnalyzerRule for Floats {
 fn node(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let node = match node {
         LogicalPlan::Union(union) => return self::union(union),
+        LogicalPlan::Projection(mut outer) => {
+            // `insert into t (moment) select ? from a`: the cast is over the column that has the parameter.
+            if let LogicalPlan::Projection(inner) = outer.input.as_ref() {
+                for e in &mut outer.expr {
+                    let alias = if let Expr::Alias(a) = e { &mut a.expr } else { e };
+                    let Expr::Cast(c) = alias else { continue };
+                    let Expr::Column(column) = c.expr.as_ref() else { continue };
+                    let given = inner.schema.maybe_index_of_column(column).map(|i| inner.expr[i].clone().unalias());
+                    if let Some(moment) = given.filter(|_| zoned(c.field.data_type())).as_ref().and_then(instant) {
+                        *c.expr = moment;
+                    }
+                }
+            }
+            LogicalPlan::Projection(outer)
+        }
         LogicalPlan::Join(mut join) => {
             for (left, right) in &mut join.on {
                 let types = [left.get_type(join.left.schema())?, right.get_type(join.right.schema())?];
@@ -87,6 +106,10 @@ fn exact(e: &Expr) -> Option<Expr> {
             Some(Expr::Literal(ScalarValue::Decimal128(Some(value), digits as u8, scale as i8), metadata.clone()))
         }
         Expr::Literal(ScalarValue::Float64(None), _) => Some(e.clone()),
+        // A parameter comes with its type.
+        Expr::Cast(c) if matches!(c.expr.as_ref(), Expr::Literal(v, _) if v.data_type() == *c.field.data_type()) => {
+            exact(&c.expr)
+        }
         Expr::Negative(e) => Some(Expr::Negative(Box::new(exact(e)?))),
         Expr::Alias(a) => Some(exact(&a.expr)?.alias_qualified(a.relation.clone(), &a.name)),
         _ => None,
@@ -113,6 +136,14 @@ fn float(e: Expr, ty: &DataType) -> Expr {
 /// Values that will be compared with each other, or be in the same column.
 fn align(all: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = all.iter().map(|e| e.get_type(schema)).collect::<Result<Vec<_>>>()?;
+    if types.iter().any(zoned) {
+        let mut changed = false;
+        for (e, moment) in all.iter_mut().filter_map(|e| Some((instant(e)?, e))).map(|(moment, e)| (e, moment)) {
+            **e = moment;
+            changed = true;
+        }
+        return Ok(changed);
+    }
     if !types.iter().any(is_decimal) || !types.iter().any(is_float) {
         return Ok(false);
     }
@@ -141,6 +172,8 @@ fn expression(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             if mixed {
                 **expr = float(expr.as_ref().clone(), &ty);
                 *subquery = subquery.with_plan(Arc::new(floats(&subquery.subquery, &[0])?));
+            } else if let Some(moment) = instant(expr).filter(|_| zoned(&given)) {
+                **expr = moment;
             } else if let Some(number) = exact(expr).filter(|_| is_decimal(&given)) {
                 **expr = number;
             }
@@ -161,6 +194,14 @@ fn expression(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nullif" | "greatest" | "least") => {
             align(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?
         }
+        // As when it goes into a column with a time zone.
+        Expr::Cast(c) if zoned(c.field.data_type()) => match instant(&c.expr) {
+            Some(moment) => {
+                *c.expr = moment;
+                true
+            }
+            None => false,
+        },
         _ => false,
     };
     Ok(if changed { Transformed::yes(e) } else { Transformed::no(e) })

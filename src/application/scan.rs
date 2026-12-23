@@ -1,5 +1,6 @@
 //! One reading of a remote table, and how it is written in SQL.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::common::ScalarValue;
@@ -61,8 +62,8 @@ fn neutral(expr: &Arc<dyn PhysicalExpr>) -> Option<Condition> {
     if let Some(list) = e.downcast_ref::<InListExpr>().filter(|l| !l.negated()) {
         let values = list.list().iter().map(literal).collect::<Option<Vec<_>>>()?;
         let mut values: Vec<_> = values.into_iter().filter(|v| !v.is_null()).cloned().collect();
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        values.dedup();
+        let mut seen = HashSet::new();
+        values.retain(|v| seen.insert(v.clone()));
         return (!values.is_empty()).then_some(Condition::In(column(list.expr())?, values));
     }
     let b = e.downcast_ref::<BinaryExpr>()?;

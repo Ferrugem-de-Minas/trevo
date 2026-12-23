@@ -2,7 +2,7 @@
 //! or `select a.id, a.id`. The planner wants every name to be different, so the
 //! repeated ones get a mark, which the result and the errors no longer have.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -15,13 +15,23 @@ use datafusion::sql::sqlparser::ast::{self, Expr, Ident, SelectItem, SetExpr, Vi
 use futures::StreamExt;
 
 use super::native::fold;
+use super::syntax;
+use crate::domain::types::ColType;
 
 const MARK: &str = "__trevo_same";
 
 pub fn mark(statement: &mut Statement) {
     match statement {
         Statement::Statement(s) => {
-            let _ = VisitMut::visit(s.as_mut(), &mut Marker { depth: 0, made: 0 });
+            let mut marker = Marker { depth: 0, made: 0 };
+            // The names don't matter here, and a cast has the one of its column:
+            // `insert into t (day, moment) select cast(x.ts as date), x.ts`.
+            if let ast::Statement::Insert(insert) = s.as_mut() {
+                if let Some(query) = &mut insert.source {
+                    marker.every(&mut query.body);
+                }
+            }
+            let _ = VisitMut::visit(s.as_mut(), &mut marker);
         }
         Statement::Explain(e) => mark(&mut e.statement),
         _ => {}
@@ -58,6 +68,51 @@ pub fn restore(rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
     Box::pin(RecordBatchStreamAdapter::new(schema, rows))
 }
 
+fn without_casts(mut e: Expr) -> String {
+    let _ = ast::visit_expressions_mut(&mut e, |e| {
+        while let Expr::Cast { expr, .. } | Expr::Nested(expr) = e {
+            *e = std::mem::replace(expr, Expr::value(ast::Value::Null));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    e.to_string()
+}
+
+/// `max(day)` and `max(cast(day as timestamp))` have the same name for the planner.
+/// `arrow_cast` does the same as a cast, and keeps its name.
+fn casts_in_aggregates(query: &mut ast::Query) {
+    let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let _ = ast::visit_expressions(query, |e| {
+        if matches!(e, Expr::Function(_)) {
+            calls.entry(without_casts(e.clone())).or_default().insert(e.to_string());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let repeated: BTreeSet<String> = calls.into_values().filter(|all| all.len() > 1).flatten().collect();
+    if repeated.is_empty() {
+        return;
+    }
+    let _ = ast::visit_expressions_mut(query, |e| {
+        if matches!(e, Expr::Function(_)) && repeated.contains(&e.to_string()) {
+            let _ = ast::visit_expressions_mut(e, |e| {
+                let Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, .. } = e else {
+                    return ControlFlow::<()>::Continue(());
+                };
+                let written = data_type.to_string();
+                // Without its size, a decimal is another type for the planner.
+                let sized = written.contains('(') || !matches!(ColType::parse(&written), Some(ColType::Decimal(..)));
+                if let Some(ty) = ColType::parse(&written).filter(|_| sized) {
+                    if let Ok(call) = syntax::expression(&format!("arrow_cast({expr}, '{}')", ty.arrow())) {
+                        *e = call;
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 struct Marker {
     /// How many queries there are around this one.
     depth: usize,
@@ -81,6 +136,12 @@ impl Item {
             _ => return None,
         };
         let aliased = alias.is_some();
+        // The planner gives a cast the name of what is inside.
+        let whole = expr;
+        let mut expr = expr;
+        while let Expr::Cast { expr: inside, .. } | Expr::Nested(inside) = expr {
+            expr = inside;
+        }
         let path: &[Ident] = match expr {
             Expr::Identifier(i) => std::slice::from_ref(i),
             Expr::CompoundIdentifier(path) => path,
@@ -92,7 +153,8 @@ impl Item {
             (None, Some((name, before))) => (name.clone(), Some(before.join("."))),
             (None, None) => (expr.to_string(), None),
         };
-        let expr = if path.is_empty() { expr.to_string() } else { path.join(".") };
+        let simple = matches!(whole, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+        let expr = if simple { path.join(".") } else { whole.to_string() };
         Some(Self { position, label, qualifier, expr, aliased })
     }
 
@@ -107,6 +169,23 @@ impl Item {
 }
 
 impl Marker {
+    fn every(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                for item in &mut select.projection {
+                    if let SelectItem::UnnamedExpr(expr) = item {
+                        self.made += 1;
+                        let alias = Ident::with_quote('"', format!("{MARK}{}_{expr}", self.made));
+                        *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => [left, right].into_iter().for_each(|side| self.every(side)),
+            SetExpr::Query(query) => self.every(&mut query.body),
+            _ => {}
+        }
+    }
+
     fn select(&mut self, select: &mut ast::Select, read: bool) {
         let items = select.projection.iter().enumerate().filter_map(|(i, item)| Item::new(i, item));
         let mut groups: BTreeMap<String, Vec<Item>> = BTreeMap::new();
@@ -150,6 +229,7 @@ impl VisitorMut for Marker {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
+        casts_in_aggregates(query);
         self.body(&mut query.body, self.depth > 0);
         self.depth += 1;
         ControlFlow::Continue(())
@@ -164,7 +244,6 @@ impl VisitorMut for Marker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::syntax;
 
     fn marked(sql: &str) -> String {
         let mut statement = syntax::statement(sql).unwrap();
@@ -182,6 +261,11 @@ mod tests {
             ("select a.id, A.ID from a", "SELECT a.id, A.ID AS \"~1_id\" FROM a"),
             ("select max(k), max(k) from a", "SELECT max(k) AS \"max(k)\", max(k) AS \"~1_max(k)\" FROM a"),
             ("select 1 as x, 2 as x", "SELECT 1 AS x, 2 AS \"~1_x\""),
+            ("select a.d, cast(a.d as date) from a", "SELECT a.d, CAST(a.d AS DATE) AS \"~1_d\" FROM a"),
+            (
+                "select max(d) as x, max(cast(d as date)) as y from a",
+                "SELECT max(d) AS x, max(arrow_cast(d, 'Date32')) AS y FROM a",
+            ),
             // The name can't tell which one.
             (
                 "select t.* from (select a.id, b.id from a, b) t",

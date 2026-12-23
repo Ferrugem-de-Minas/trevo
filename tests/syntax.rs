@@ -2,6 +2,8 @@
 
 mod common;
 
+use datafusion::common::ScalarValue;
+
 use common::{configured, error, rows, run};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -250,4 +252,53 @@ async fn the_smallest_integer_has_no_positive() {
     let table = "remote('vendas', 'select -9223372036854775808 as n union all select -3')";
     let sql = format!("select t.n from {table} t join (select -3 as k) k on t.n = k.k where abs(k.k) < 7");
     assert_eq!(rows(&e, &sql).await, ["-3"]);
+}
+
+/// Each of these was once refused, or gave something else: random queries found them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_random_queries_found() {
+    let (Some(e), Some(apart)) =
+        (configured(str::to_string).await, configured(|toml| format!("run_at_source = false\n{toml}")).await)
+    else {
+        return;
+    };
+    let moment = "timestamp '2026-02-28 13:14:15.123456'";
+    for (sql, expected) in [
+        // Moments keep their zone and their microseconds, and times are compared as such.
+        ("select cast(cast(tz as timestamptz) as varchar) from vendas.tipos where id = 1", vec!["2026-02-28T13:14:15.123456Z"]),
+        ("select id from vendas.tipos where t = time '13:14:15.123456'", vec!["1"]),
+        ("select id from vendas.tipos where ts <= timestamp '9999-12-31 00:00:00' order by id", vec!["1", "2"]),
+        // The same column, once as it is and once with another type.
+        ("select t.d, cast(t.d as date) from vendas.tipos t where id = 1", vec!["2026-02-28|2026-02-28"]),
+        (
+            "select cast(max(d) as varchar), cast(max(cast(d as timestamp)) as varchar) from vendas.tipos",
+            vec!["2026-02-28|2026-02-28T00:00:00"],
+        ),
+        // Whether the CASE can be null is known in one place and not in the other.
+        (
+            "select count(*) from (select distinct a.id, case when a.n >= b.id then a.n else 0.001 end as c \
+             from vendas.tipos a join eventos.tipos b on a.id = b.id) w",
+            vec!["2"],
+        ),
+        // ClickHouse can't turn the larger number into the type of the decimal.
+        ("select count(*) from eventos.tipos where n < u8 or n >= u8", vec!["2"]),
+    ] {
+        for e in [&e, &apart] {
+            assert_eq!(rows(e, sql).await, expected, "{sql}");
+        }
+    }
+    let number = |n: i64| ScalarValue::Int64(Some(n));
+    let time = ScalarValue::Time64Microsecond(Some(47_655_123_456));
+    let micros = ScalarValue::TimestampMicrosecond(Some(1_772_284_455_123_456), None);
+    for (sql, params, expected) in [
+        ("select sum($1), coalesce(null, $1) from vendas.tipos where id < $2", vec![number(5), number(3)], "10|5"),
+        ("select id from vendas.tipos where t = $1", vec![time], "1"),
+        (&*format!("select id from vendas.tipos where ts = $1 and $1 = {moment}"), vec![micros], "1"),
+        ("select count(*) from vendas.tipos where $1 is null", vec![ScalarValue::Null], "3"),
+    ] {
+        for e in [&e, &apart] {
+            let got = common::run(e, sql, params.clone()).await.unwrap_or_else(|x| panic!("{sql}: {x}"));
+            assert_eq!(common::text(&got), [expected], "{sql}");
+        }
+    }
 }

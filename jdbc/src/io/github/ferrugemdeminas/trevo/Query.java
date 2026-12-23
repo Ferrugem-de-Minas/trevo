@@ -214,6 +214,11 @@ final class Query {
         } else if (v instanceof LocalTime) {
             out.writeByte(Column.TIME);
             out.writeLong(((LocalTime) v).toNanoOfDay() / 1000);
+        } else if (v instanceof Timestamp) {
+            // An hour here and an instant: the engine takes the one that the query needs.
+            out.writeByte(14);
+            out.writeLong(micros(((Timestamp) v).toInstant()));
+            out.writeInt((int) java.time.Duration.between(((Timestamp) v).toInstant(), ((Timestamp) v).toLocalDateTime().toInstant(ZoneOffset.UTC)).getSeconds());
         } else if (v instanceof LocalDateTime) {
             out.writeByte(Column.TIMESTAMP);
             out.writeLong(micros(((LocalDateTime) v).toInstant(ZoneOffset.UTC)));
@@ -243,7 +248,7 @@ final class Query {
         if (v instanceof java.math.BigInteger) return new BigDecimal((java.math.BigInteger) v);
         if (v instanceof Date) return ((Date) v).toLocalDate();
         if (v instanceof Time) return ((Time) v).toLocalTime();
-        if (v instanceof Timestamp) return ((Timestamp) v).toLocalDateTime();
+        if (v instanceof Timestamp) return ((Timestamp) v).clone();
         if (v instanceof java.util.Date) return ((java.util.Date) v).toInstant();
         if (v instanceof OffsetDateTime) return ((OffsetDateTime) v).toInstant();
         if (v instanceof ZonedDateTime) return ((ZonedDateTime) v).toInstant();

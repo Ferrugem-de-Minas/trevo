@@ -57,6 +57,7 @@ public class DriverTest {
             test("types", () -> types(c));
             test("metadata", () -> metadata(c));
             test("parameters", () -> parameters(c));
+            test("every value as a parameter", () -> everyParameter(c));
             test("paging and max rows", () -> paging(c));
             test("going back", () -> scroll(c));
             test("cancel and timeout", () -> cancel(c));
@@ -164,6 +165,57 @@ public class DriverTest {
             p.setInt(1, 3);
             equal("José", rows(p.executeQuery(), "nome"));
         }
+    }
+
+    /** What was read goes back as a parameter, and is still the same. */
+    static void everyParameter(Connection c) throws Exception {
+        int checked = 0;
+        for (String table : new String[] {"vendas.tipos", "crm.tipos", "crm_maria.tipos", "eventos.tipos"}) {
+            List<Object[]> all = new ArrayList<>();
+            List<String> names = new ArrayList<>();
+            try (Statement s = c.createStatement(); ResultSet r = s.executeQuery("select * from " + table)) {
+                ResultSetMetaData m = r.getMetaData();
+                for (int i = 1; i <= m.getColumnCount(); i++) names.add(m.getColumnName(i));
+                while (r.next()) {
+                    for (String name : names) {
+                        Object value = r.getObject(name);
+                        // The class of JDBC for a time has no microseconds.
+                        if (value instanceof java.sql.Time) value = r.getObject(name, java.time.LocalTime.class);
+                        // 0.1 is another number with fewer bits, and nothing is equal to NaN.
+                        boolean odd = value instanceof Float || value instanceof Double && ((Double) value).isNaN();
+                        if (value != null && !odd) all.add(new Object[] {name, r.getInt("id"), value});
+                    }
+                }
+            }
+            for (Object[] one : all) {
+                String x = "x.\"" + one[0] + "\"";
+                String sql = "select ? as sent, coalesce(?, " + x + ") as same, max(?) as most, count(*) as n, count(nullif(?, " + x + ")) as other from "
+                    + table + " x where x.id = ? and " + x + " = ? and ? in (" + x + ") group by " + x;
+                try (PreparedStatement p = c.prepareStatement(sql)) {
+                    for (int i = 1; i <= 7; i++) p.setObject(i, i == 5 ? one[1] : one[2]);
+                    ResultSet r = p.executeQuery();
+                    if (!r.next()) throw new AssertionError(table + "." + one[0] + " = " + one[2] + " finds nothing");
+                    for (String name : new String[] {"sent", "same", "most"}) {
+                        Object back = one[2] instanceof java.time.LocalTime ? r.getObject(name, java.time.LocalTime.class) : r.getObject(name);
+                        String got = text(back);
+                        if (!text(one[2]).equals(got)) throw new AssertionError(table + "." + one[0] + ": " + text(one[2]) + " came back as " + got);
+                    }
+                    equal("1|0", r.getString("n") + "|" + r.getString("other"));
+                    checked++;
+                } catch (SQLException e) {
+                    throw new AssertionError(table + "." + one[0] + " = " + text(one[2]), e);
+                }
+            }
+        }
+        if (checked < 80) throw new AssertionError("only " + checked);
+    }
+
+    /** A number is the same with more zeros, and bytes don't know how to compare themselves. */
+    static String text(Object value) {
+        if (value instanceof byte[]) return java.util.Arrays.toString((byte[]) value);
+        if (value instanceof BigDecimal) return ((BigDecimal) value).stripTrailingZeros().toPlainString();
+        if (value instanceof Number && !(value instanceof Double)) return new BigDecimal(value.toString()).stripTrailingZeros().toPlainString();
+        return String.valueOf(value);
     }
 
     static void paging(Connection c) throws Exception {

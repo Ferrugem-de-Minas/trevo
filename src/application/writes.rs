@@ -8,11 +8,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
+use datafusion::arrow::compute::{cast_with_options, CastOptions};
+use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::logical_expr::{DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, WriteOp};
+use datafusion::logical_expr::{cast, DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, WriteOp};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::{col, SessionContext};
 use datafusion::sql::parser::Statement;
@@ -23,7 +25,7 @@ use super::catalog::RemoteTable;
 use super::federation;
 use crate::domain::dialect::Dialect;
 use crate::domain::literal::storable;
-use crate::domain::types::{at, Column, Filter};
+use crate::domain::types::{at, ColType, Column, Filter};
 use crate::domain::values::{value, Value};
 
 /// Per INSERT or DELETE statement.
@@ -108,6 +110,24 @@ async fn rows(ctx: &SessionContext, plan: LogicalPlan) -> Result<SendableRecordB
     ctx.execute_logical_plan(plan).await?.execute_stream().await
 }
 
+/// The values as the columns of the table keep them. Usually they already come like this.
+fn fitted(batch: RecordBatch, columns: &[(usize, &Column)]) -> Result<RecordBatch> {
+    let mut arrays = batch.columns().to_vec();
+    for (at, column) in columns {
+        let ty = column.ty().arrow();
+        if *arrays[*at].data_type() != ty {
+            // Never NULL for what doesn't fit.
+            let how = CastOptions { safe: false, ..Default::default() };
+            arrays[*at] = cast_with_options(&arrays[*at], &ty, &how)
+                .map_err(|e| DataFusionError::Execution(format!("column {}: {e}", column.name)))?;
+        }
+    }
+    let schema = batch.schema();
+    let fields = schema.fields().iter().zip(&arrays).map(|(f, a)| Field::new(f.name(), a.data_type().clone(), true));
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(Arc::new(Schema::new(fields.collect::<Vec<_>>())), arrays, &options)?)
+}
+
 fn cell(batch: &RecordBatch, i: usize, row: usize, column: &Column, dialect: Dialect) -> Result<String> {
     let found = value(batch.column(i).as_ref(), row, column.ty());
     storable(&found, column.ty(), dialect).map_err(|e| DataFusionError::Execution(format!("column {}: {e}", column.name)))
@@ -117,6 +137,7 @@ async fn insert(ctx: &SessionContext, table: &RemoteTable, input: &Arc<LogicalPl
     let q = table.source.dialect();
     let picked: Vec<usize> =
         (0..table.columns.len()).filter(|i| named.is_empty() || named.contains(&table.columns[*i].name)).collect();
+    let wanted: Vec<(usize, &Column)> = picked.iter().map(|i| (*i, &table.columns[*i])).collect();
     let names: Vec<_> = picked.iter().map(|i| table.columns[*i].quoted(q)).collect();
     let head = format!("INSERT INTO {} ({}) VALUES ", table.from, names.join(", "));
     let mut source = rows(ctx, input.as_ref().clone()).await?;
@@ -132,7 +153,7 @@ async fn insert(ctx: &SessionContext, table: &RemoteTable, input: &Arc<LogicalPl
     let (mut statement, mut pending, mut total) = (head.clone(), 0, 0u64);
     while let Some(batch) = batches.next().await {
         // An error here drops the writer, which undoes everything.
-        let batch = batch?;
+        let batch = fitted(batch?, &wanted)?;
         for row in 0..batch.num_rows() {
             let cells = picked.iter().map(|i| cell(&batch, *i, row, &table.columns[*i], q));
             let cells = cells.collect::<Result<Vec<_>>>()?.join(", ");
@@ -158,12 +179,16 @@ async fn count_first(ctx: &SessionContext, input: &LogicalPlan, q: Dialect) -> R
     if q != Dialect::Clickhouse {
         return Ok(None);
     }
+    count(ctx, input).await.map(Some)
+}
+
+async fn count(ctx: &SessionContext, input: &LogicalPlan) -> Result<u64> {
     let mut total = 0;
     let mut found = rows(ctx, input.clone()).await?;
     while let Some(batch) = found.next().await {
         total += batch?.num_rows() as u64;
     }
-    Ok(Some(total))
+    Ok(total)
 }
 
 /// The condition in the SQL of the database, when it can decide alone. Empty for every row.
@@ -249,11 +274,16 @@ async fn update(ctx: &SessionContext, table: &RemoteTable, dml: &DmlStatement) -
             Expr::Column(c) if c.name == table.columns[i].name && !assigned_itself(c, &dml.table_name, &projection.input) => {
                 target = c.relation.clone().unwrap_or(target);
             }
+            // So that a parameter knows that the column wants an instant.
+            _ if table.columns[i].ty() == ColType::TimestampTz => {
+                changed.push((i, cast(plain.clone(), ColType::TimestampTz.arrow())));
+            }
             _ => changed.push((i, plain.clone())),
         }
     }
     if changed.is_empty() {
-        return Ok(0);
+        // Every column keeps its value, but the rows were still found.
+        return count(ctx, &projection.input).await;
     }
     // Constants only: the database does everything.
     let plan = ctx.state().optimize(
@@ -299,11 +329,13 @@ async fn update(ctx: &SessionContext, table: &RemoteTable, dml: &DmlStatement) -
     }
     picked.extend(changed.iter().map(|(i, e)| e.clone().alias(format!("v{i}"))));
     let plan = LogicalPlanBuilder::from(projection.input.as_ref().clone()).project(picked)?.build()?;
+    let first = key.len() + read.len();
+    let given: Vec<(usize, &Column)> = changed.iter().enumerate().map(|(n, (i, _))| (first + n, &table.columns[*i])).collect();
     let mut statements = vec![];
     let mut seen = BTreeSet::new();
     let mut found = rows(ctx, plan).await?;
     while let Some(batch) = found.next().await {
-        let batch = batch?;
+        let batch = fitted(batch?, &given)?;
         for row in 0..batch.num_rows() {
             let parts = |range: &[usize], from: usize| {
                 let parts = range.iter().enumerate().map(|(n, i)| matches(&batch, from + n, row, &table.columns[*i], q));

@@ -2,9 +2,10 @@
 //! other databases.
 
 use std::any::TypeId;
+use std::ops::ControlFlow;
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion::common::DFSchema;
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{binary_expr, cast, Expr as Planned, ExprSchemable, Operator};
@@ -14,6 +15,8 @@ use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, Precedence};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::Token;
+
+use super::moments;
 
 /// The generic dialect, where XOR joins conditions as AND and OR do, and where
 /// `CAST(x, 'type')` works too.
@@ -128,6 +131,74 @@ pub fn statement(sql: &str) -> Result<Statement, String> {
     }
 }
 
+/// Says the types of the parameters before the query is planned. Otherwise the plan
+/// is made without knowing them, and `sum(?)` or `coalesce(?, x)` has no type.
+pub fn typed(statement: &mut Statement, params: &[ScalarValue]) {
+    let inner = match statement {
+        Statement::Statement(inner) => inner,
+        Statement::Explain(e) => return typed(&mut e.statement, params),
+        _ => return,
+    };
+    let _ = ast::visit_expressions_mut(inner.as_mut(), |e| {
+        let Expr::Value(v) = e else { return ControlFlow::<()>::Continue(()) };
+        let ast::Value::Placeholder(name) = &v.value else { return ControlFlow::Continue(()) };
+        let value = name.strip_prefix('$').and_then(|n| n.parse::<usize>().ok()).and_then(|n| params.get(n.wrapping_sub(1)));
+        // A number that nobody gave stays, for the planner to complain.
+        let ty = match value {
+            Some(ScalarValue::Null) => {
+                v.value = ast::Value::Null;
+                return ControlFlow::Continue(());
+            }
+            Some(value) if moments::written(value).is_some() => {
+                if let Ok(call) = expression(&moments::written(value).unwrap_or_default()) {
+                    *e = call;
+                }
+                return ControlFlow::Continue(());
+            }
+            Some(ScalarValue::Boolean(_)) => "boolean".to_string(),
+            Some(ScalarValue::Int64(_)) => "bigint".into(),
+            Some(ScalarValue::Float64(_)) => "double".into(),
+            Some(ScalarValue::Decimal128(_, p, s) | ScalarValue::Decimal256(_, p, s)) => format!("decimal({p}, {s})"),
+            Some(ScalarValue::Date32(_)) => "date".into(),
+            Some(ScalarValue::Time64Microsecond(_)) => {
+                if let Ok(call) = expression(&format!("arrow_cast({name}, 'Time64(µs)')")) {
+                    *e = call;
+                }
+                return ControlFlow::Continue(());
+            }
+            Some(ScalarValue::TimestampMicrosecond(_, None)) => "timestamp(6)".into(),
+            Some(ScalarValue::TimestampMicrosecond(_, Some(_))) => "timestamp(6) with time zone".into(),
+            Some(ScalarValue::Utf8(_)) => "varchar".into(),
+            Some(ScalarValue::Binary(_)) => "bytea".into(),
+            _ => return ControlFlow::Continue(()),
+        };
+        if let Ok(cast) = expression(&format!("cast({name} as {ty})")) {
+            *e = cast;
+        }
+        ControlFlow::Continue(())
+    });
+}
+
+/// A moment has microseconds, as in the databases. The nanoseconds of DataFusion
+/// only go from 1677 to 2262.
+pub fn microseconds(statement: &mut Statement) {
+    let Statement::Statement(statement) = statement else { return };
+    let _ = ast::visit_expressions_mut(statement.as_mut(), |e| {
+        // There is no name for a time in microseconds.
+        if matches!(e, Expr::TypedString(t) if matches!(t.data_type, ast::DataType::Time(None, _))) {
+            if let Ok(call) = expression(&format!("arrow_cast({e}, 'Time64(µs)')")) {
+                *e = call;
+            }
+        }
+        if let Expr::Cast { data_type, .. } | Expr::TypedString(ast::TypedString { data_type, .. }) = e {
+            if let ast::DataType::Timestamp(precision @ None, _) = data_type {
+                *precision = Some(6);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 pub fn expression(sql: &str) -> Result<Expr, String> {
     let mut parser = Parser::new(&Syntax).try_with_sql(sql).map_err(|e| e.to_string())?;
     let expr = parser.parse_expr().map_err(|e| e.to_string())?;
@@ -185,7 +256,7 @@ mod tests {
 
     /// Without the parentheses, which stay in the tree.
     fn plain(mut e: Expr) -> Expr {
-        let _: std::ops::ControlFlow<()> = ast::visit_expressions_mut(&mut e, |e| {
+        let _: ControlFlow<()> = ast::visit_expressions_mut(&mut e, |e| {
             while let Expr::Nested(inner) = e {
                 *e = (**inner).clone();
             }

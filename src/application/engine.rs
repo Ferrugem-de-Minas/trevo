@@ -10,6 +10,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::ScalarValue;
 use datafusion::error::DataFusionError;
+use datafusion::execution::disk_manager::DiskManagerBuilder;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility};
@@ -137,13 +138,22 @@ impl Engine {
             .with_default_catalog_and_schema(HOME, "public")
             .with_create_default_catalog_and_schema(false)
             .with_target_partitions(std::thread::available_parallelism().map_or(4, |n| n.get().min(4)));
+        // What a moment with a time zone is shown in. Without it, a cast would lose the zone.
+        session.options_mut().execution.time_zone = Some("UTC".parse().map_err(message)?);
+        // In `case when a > 1 then a end`, whether the result can be null is worked out twice,
+        // and one of the two may know less. That is no reason to refuse the query.
+        session.options_mut().execution.skip_physical_aggregate_schema_check = true;
         let options = &mut session.options_mut().optimizer;
         // Joins keep the smaller side whole, and send its keys to the other
         // database. Splitting it in partitions would make that filter untranslatable.
         options.repartition_joins = false;
         options.hash_join_inlist_pushdown_max_distinct_values = estimates::MAX_KEYS;
         options.hash_join_inlist_pushdown_max_size = 1024 * 1024;
+        // The files of a sort are read together, with some rows of each in memory. The
+        // sorts of a join do that at the same time, so none may open all that would fit.
+        let files = DiskManagerBuilder::default().with_max_spill_merge_fan_in((config.memory_limit_mb / 10).max(2));
         let runtime = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(files)
             .with_memory_pool(Arc::new(Memory::new(config.memory_limit_mb.saturating_mul(1024 * 1024))))
             .build_arc()
             .map_err(message)?;
@@ -159,6 +169,7 @@ impl Engine {
         rules.push(Arc::new(Rewrites));
         let ctx = SessionContext::new_with_state(state.with_analyzer_rules(rules).build());
         ctx.register_udf(coalesce::function());
+        ctx.register_udf(super::moments::function());
         ctx.register_udtf("remote", Arc::new(RemoteFunction(members.clone())));
         external.into_iter().for_each(|f| ctx.register_udf(f.into()));
         // Hash joins need one side in memory. Sort-merge joins are slower, but go to the disk.
@@ -325,6 +336,7 @@ impl Engine {
         // The definitions of the user may use them too.
         native.apply(statement)?;
         native.check(statement)?;
+        syntax::microseconds(statement);
         labels::mark(statement);
         Ok(())
     }
@@ -336,6 +348,9 @@ impl Engine {
             SQLOptions::new().with_allow_ddl(false).with_allow_dml(true).with_allow_copy(false).with_allow_statements(false);
         let named = writes::named_columns(&statement)?;
         writes::prepare(&mut statement);
+        if !params.is_empty() {
+            syntax::typed(&mut statement, &params);
+        }
         let mut plan = contexts.usual.state().statement_to_plan(statement).await?;
         options.verify_plan(&plan)?;
         let key = self.cache.as_ref().map(|_| {

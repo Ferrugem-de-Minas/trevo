@@ -129,10 +129,21 @@ impl Translator<'_> {
                     let same = l.exact && r.exact && l.ty == r.ty && l.uuid == r.uuid && l.bytes == r.bytes;
                     let plain = l.guards.is_empty() && r.guards.is_empty();
                     (same && plain && !(op_is_range(*op) && l.ty == ColType::Text))
-                        .then(|| Some(format!("{} {} {}", l.sql, sign(*op)?, r.sql)))?
+                        .then(|| Some(format!("{} {} {}", self.wide(&l), sign(*op)?, self.wide(&r))))?
                 }
                 _ => None,
             },
+        }
+    }
+
+    /// To compare a number with a decimal, ClickHouse turns it into the type of the
+    /// decimal, and fails when it doesn't fit.
+    fn wide(&self, operand: &Operand) -> String {
+        match operand.ty {
+            ColType::Decimal(_, scale) if self.dialect == Dialect::Clickhouse => {
+                format!("toDecimal256({}, {scale})", operand.sql)
+            }
+            _ => operand.sql.clone(),
         }
     }
 
@@ -163,13 +174,7 @@ impl Translator<'_> {
         }
         let values: Vec<_> = values.into_iter().collect();
         let not = if list.negated() { "NOT " } else { "" };
-        // ClickHouse would turn each value into the type of the column, and fail when one doesn't fit.
-        let sql = match operand.ty {
-            ColType::Decimal(_, scale) if self.dialect == Dialect::Clickhouse => {
-                format!("toDecimal256({}, {scale})", operand.sql)
-            }
-            _ => operand.sql.clone(),
-        };
+        let sql = self.wide(&operand);
         let chunks = values.chunks(self.dialect.max_list().min(values.len().max(1)));
         // In a plain list, ClickHouse refuses a decimal for a UInt64 and a DateTime64 for a DateTime.
         let subquery = self.dialect == Dialect::Clickhouse && matches!(operand.ty, ColType::Decimal(..) | ColType::TimestampTz);

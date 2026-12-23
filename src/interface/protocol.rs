@@ -463,6 +463,7 @@ impl Reader<'_> {
             11 => ScalarValue::TimestampMicrosecond(Some(self.i64()?), Some("UTC".into())),
             12 => ScalarValue::Utf8(Some(self.str()?)),
             13 => ScalarValue::Binary(Some(self.bytes()?)),
+            14 => crate::application::moments::parameter(self.i64()?, self.u32()? as i32),
             t => return Err(format!("unknown parameter type {t}")),
         })
     }

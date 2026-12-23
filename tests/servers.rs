@@ -5,6 +5,8 @@ mod common;
 
 use std::sync::Arc;
 
+use common::judge::{changes, check, count, seed, Judge, Way};
+use common::random::{inserts, kept, small, Dice, Shape, Writer, SERVERS, SHAPES};
 use common::{error, rows, run};
 use trevo::application::engine::Engine;
 use trevo::infrastructure::{config::Config, sources::Connector};
@@ -227,6 +229,68 @@ async fn cassandra() {
     assert_eq!(rows(&e, &native.replace("'A%'", "'x%'")).await.len(), 0);
     assert!(error(&e, &format!("select np('cassandra', 'id') from {t}")).await.contains("no expressions"));
     assert!(error(&e, &format!("delete from {t}")).await.contains("no transactions"));
+}
+
+/// Random queries and changes over one of these and a PostgreSQL. See tests/random.rs.
+async fn random(name: &str, short: &str) {
+    let Some(source) = source(name) else { return };
+    let toml = format!("[sources]\n{short} = {source}\npg = 'postgres://trevo:trevo@127.0.0.1:56432/vendas'");
+    let open = || async {
+        let writable = toml.replace("'postgres:", "{ url = 'postgres:").replace("/vendas'", "/vendas', writable = true }");
+        let e = Engine::open(&Config::from_toml(&writable).unwrap(), Arc::new(Connector::default())).await.unwrap();
+        for m in e.members.all() {
+            assert!(m.tables.is_ok(), "{}: {:?}", m.name, m.tables);
+        }
+        e
+    };
+    let judge = Judge::new(short).await;
+    let server = SERVERS.iter().find(|s| s.name == short).unwrap();
+    let shapes: Vec<&Shape> = vec![server, &SHAPES[0]];
+    let engine = open().await;
+    for shape in &shapes {
+        for (n, table) in ["r_a", "r_b", "r_w"].into_iter().enumerate() {
+            let rows = if table == "r_w" { vec![] } else { small(&mut Dice(seed() * 1000 + n as u64), 14) };
+            let rows = kept(shape.name, rows);
+            judge.put(shape, table, &rows).await;
+            let mut all = vec![];
+            if shape.name == "sy" {
+                all.push(format!("delete from {table}"));
+            } else {
+                let _ = engine.execute_on(shape.name, &format!("drop table {table}")).await;
+                all.push(shape.create(table, false));
+            }
+            for sql in all.into_iter().chain(inserts(shape.name, table, &rows)) {
+                engine.execute_on(shape.name, &sql).await.unwrap_or_else(|e| panic!("{}: {e}\n{sql}", shape.name));
+            }
+        }
+    }
+    let engine = open().await;
+    let mut writer = Writer::new(seed(), shapes.clone(), &["r_a", "r_b"]);
+    let queries = (0..count(400)).map(|_| writer.query()).collect();
+    check(&judge, queries, &[(&engine, Way::There), (&engine, Way::Here), (&engine, Way::Parameters)], 4).await;
+    if server.writable {
+        changes(&judge, &engine, &shapes, &[0], &["r_a", "r_b"]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_random() {
+    random("oracle", "ora").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_server_random() {
+    random("sqlserver", "ms").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn db2_random() {
+    random("db2", "d2").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sybase_random() {
+    random("sybase", "sy").await;
 }
 
 /// Without counting, from the statistics that each database keeps.

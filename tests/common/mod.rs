@@ -1,6 +1,9 @@
 //! What the tests against real databases share.
 #![allow(dead_code)]
 
+pub mod judge;
+pub mod random;
+
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, RecordBatch};
