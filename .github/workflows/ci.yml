@@ -82,6 +82,8 @@ jobs:
           TREVO_TEST_DRIVERS: ${{ github.workspace }}/dist/drivers
       - if: ${{ failure() }}
         run: docker compose -f dev/servers.yml ps -a; docker compose -f dev/servers.yml logs --tail 60
+      - if: ${{ failure() && matrix.databases == 'sybase' }}
+        run: docker compose -f dev/servers.yml exec -T sybase bash -c 'tail -n 200 /opt/sybase/ASE*/install/*.log'
 
   # Compiles the engine and, on each system, runs a query through a JAR made with it.
   engine:

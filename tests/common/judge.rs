@@ -35,6 +35,10 @@ pub fn refused(error: &str) -> bool {
     .any(|known| error.contains(known))
 }
 
+fn fell(error: &str) -> bool {
+    ["ASE is terminating this process", "DB server closed connection"].iter().any(|known| error.contains(known))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Way {
     /// Each database does what it can.
@@ -302,7 +306,14 @@ pub async fn check(judge: &Judge, queries: Vec<Query>, ways: &[(&Engine, Way)], 
         }
         let mut wrong = vec![];
         for (engine, way) in ways {
-            if let Some(difference) = compare(&right, ask(engine, query, *way).await, query) {
+            let mut given = ask(engine, query, *way).await;
+            // The small Sybase of the tests falls now and then. If the query is the reason, it falls again.
+            if given.as_ref().is_err_and(|e| fell(e)) {
+                eprintln!("the server ended the connection, once more: {way:?}: {}", query.text());
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                given = ask(engine, query, *way).await;
+            }
+            if let Some(difference) = compare(&right, given, query) {
                 // One way is enough to see it.
                 wrong.push(format!("{way:?}: {}\n{difference}", query.text()));
                 break;
@@ -378,6 +389,17 @@ pub async fn changes(judge: &Judge, engine: &Engine, shapes: &[&Shape], targets:
                     (right, ours)
                 }
             };
+            // `big` is a number(19) there, with room for more than a bigint. Both start again, empty.
+            if s.name == "ora" && ours.is_ok() && right.as_ref().is_err_and(|e| e.contains("bigint out of range")) {
+                trial.rollback().await;
+                let clear = fixed("delete from ora.r_w");
+                engine.run(&clear.text(), vec![], None).await.map(drop).unwrap();
+                let mut trial = judge.begin().await;
+                trial.change(&clear.for_judge()).await.unwrap();
+                trial.commit().await;
+                refusals += 1;
+                continue;
+            }
             if let Some(difference) = given {
                 wrong.push(format!("the rows of {}\n{difference}", change.text()));
             }

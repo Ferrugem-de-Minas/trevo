@@ -282,6 +282,7 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
   listas também: `x = any(lista)`, `lista[1]` (que dá texto), `@>`, `<@`, `&&`, `cardinality(lista)` e `unnest(lista)`. Quem calcula é o Trevo, então as linhas
   vêm até ele. Em um `PreparedStatement` do JDBC, escreva `??` para o operador `?`.
 - A média e a divisão de `numeric` têm 4 casas decimais a mais que os valores, com arredondamento. `cast(2.7 as int)` dá 2; para dar 3, use `round`.
+- Um número inteiro que não cabe no tipo do resultado é um erro, em `+`, `-`, `*` e `sum`: `cast(x as decimal(38, 0))` dá mais espaço.
 - `numeric` sem precisão declarada é arredondado para 20 casas decimais. O `DateTime64` do ClickHouse mantém microssegundos.
 - O `TIME` do MySQL vai até 838 horas, então chega como texto. A data `0000-00-00` chega como NULL. O ClickHouse guarda datas de 1900 a 2299 (os tipos `Date` e `DateTime`, menos), e gravar outra é um erro.
 - O Oracle guarda um texto vazio, e bytes vazios, como NULL. Um booleano gravado num número de um dígito, `number(1)`, vira 1 ou 0.

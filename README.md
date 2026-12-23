@@ -282,6 +282,7 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
   those of lists: `x = any(list)`, `list[1]` (which gives text), `@>`, `<@`, `&&`, `cardinality(list)` and `unnest(list)`. Trevo computes them, so the rows come
   to it. In a JDBC `PreparedStatement`, write `??` for the operator `?`.
 - An average or a division of `numeric` has 4 more decimal places than the values, rounded. `cast(2.7 as int)` gives 2; for 3, use `round`.
+- A whole number that doesn't fit in the type of the result is an error, in `+`, `-`, `*` and `sum`: `cast(x as decimal(38, 0))` gives more room.
 - `numeric` without a declared precision is rounded to 20 decimal places. ClickHouse's `DateTime64` keeps microseconds.
 - MySQL's `TIME` goes to 838 hours, so it arrives as text. Its date `0000-00-00` arrives as NULL. ClickHouse keeps dates from 1900 to 2299 (its `Date` and `DateTime`, fewer), and writing another one is an error.
 - Oracle keeps an empty text, and empty bytes, as NULL. A boolean written into a number with one digit, `number(1)`, is 1 or 0.
