@@ -78,6 +78,8 @@ impl PartitionStream for KeptReading {
             let wrong = |e: &dyn std::fmt::Display| exec_datafusion_err!("can't read a temporary file: {e}");
             let file = table.file.reopen().map_err(|e| wrong(&e))?;
             for batch in FileReader::try_new_buffered(file, None).map_err(|e| wrong(&e))? {
+                // The file doesn't have the number of rows, and some joins compare the schemas.
+                let batch = batch.and_then(|b| b.with_schema(table.schema.clone()));
                 if out.blocking_send(batch.map_err(|e| wrong(&e))).is_err() {
                     break;
                 }

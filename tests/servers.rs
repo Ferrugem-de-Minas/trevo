@@ -264,6 +264,8 @@ async fn random(name: &str, short: &str) {
         for (n, table) in ["r_a", "r_b", "r_w", "r_l"].into_iter().enumerate() {
             let rows = match table {
                 "r_w" => vec![],
+                // The Sybase of the tests is small, and closes the connection when it is too much.
+                "r_l" if shape.name == "sy" => large(6_000, 7919),
                 "r_l" => large(12_000, 7919),
                 _ => small(&mut Dice(seed().wrapping_mul(1000) + n as u64), 14),
             };
@@ -280,12 +282,25 @@ async fn random(name: &str, short: &str) {
                 engine.execute_on(shape.name, &sql).await.unwrap_or_else(|e| panic!("{}: {e}\n{sql}", shape.name));
             }
             // Some take one row at a time.
-            let rows = inserts(shape.name, table, &rows);
-            let done = futures::stream::iter(&rows).map(|sql| engine.execute_on(shape.name, sql)).buffer_unordered(8);
+            let (count, mut rows) = (rows.len(), inserts(shape.name, table, &rows));
+            let mut at_once = 8;
+            // Each statement opens a connection, so they go together.
+            match shape.name {
+                "sy" => {
+                    rows = rows.chunks(50).map(|some| some.join("\n")).collect();
+                    at_once = 1;
+                }
+                "ora" => rows = rows.chunks(50).map(|some| format!("begin {}; end;", some.join("; "))).collect(),
+                _ => {}
+            }
+            let done = futures::stream::iter(&rows).map(|sql| engine.execute_on(shape.name, sql)).buffer_unordered(at_once);
             let done: Vec<Result<u64, String>> = done.collect().await;
             if let Some(e) = done.into_iter().find_map(Result::err) {
                 panic!("{}, {table}: {e:.600}", shape.name);
             }
+            let there = format!("select count(*) as n from {table}");
+            let there = common::rows(&engine, &format!("select * from remote('{}', '{there}')", shape.name)).await;
+            assert_eq!(there.concat().parse(), Ok(count as f64), "{}, {table}", shape.name);
         }
     }
     let engine = open("").await;

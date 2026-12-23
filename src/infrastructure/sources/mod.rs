@@ -3,6 +3,7 @@
 mod clickhouse;
 mod files;
 mod foreign;
+mod idle;
 mod jdbc;
 mod mongo;
 mod mysql;

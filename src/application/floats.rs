@@ -15,7 +15,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::{InList, InSubquery, SetComparison};
+use datafusion::logical_expr::expr::{InList, InSubquery, SetComparison, Sort as SortExpr};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{cast, Expr, ExprSchemable, LogicalPlan, Operator, Projection, Union};
@@ -231,6 +231,45 @@ fn expression(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         _ => false,
     };
     Ok(if changed { Transformed::yes(e) } else { Transformed::no(e) })
+}
+
+/// -0.0 and 0.0 are the same number, but a sort puts one before the other, and then the
+/// next key of the ORDER BY doesn't count. Adding 0.0 leaves only one of them.
+pub fn one_zero(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    fn key(sort: &mut SortExpr, schema: &DFSchema) -> Result<bool> {
+        let ty = sort.expr.get_type(schema)?;
+        if !is_float(&ty) {
+            return Ok(false);
+        }
+        sort.expr = sort.expr.clone() + Expr::Literal(ScalarValue::new_zero(&ty)?, None);
+        Ok(true)
+    }
+    fn keys(all: &mut [SortExpr], schema: &DFSchema) -> Result<bool> {
+        all.iter_mut().try_fold(false, |changed, sort| Ok(key(sort, schema)? || changed))
+    }
+    match node {
+        LogicalPlan::Sort(mut sort) => {
+            let changed = keys(&mut sort.expr, sort.input.schema())?;
+            Ok(Transformed::new_transformed(LogicalPlan::Sort(sort), changed))
+        }
+        LogicalPlan::Window(_) | LogicalPlan::Aggregate(_) => {
+            let schema = merge_schema(&node.inputs());
+            let names = NamePreserver::new(&node);
+            node.map_expressions(|e| {
+                let name = names.save(&e);
+                let e = e.transform_up(|mut e| {
+                    let changed = match &mut e {
+                        Expr::WindowFunction(w) => keys(&mut w.params.order_by, &schema)?,
+                        Expr::AggregateFunction(a) => keys(&mut a.params.order_by, &schema)?,
+                        _ => false,
+                    };
+                    Ok(Transformed::new_transformed(e, changed))
+                })?;
+                Ok(e.update_data(|e| name.restore(e)))
+            })
+        }
+        node => Ok(Transformed::no(node)),
+    }
 }
 
 /// The same rows, with the decimals of these columns as floats.

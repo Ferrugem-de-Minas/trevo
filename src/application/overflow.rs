@@ -24,7 +24,7 @@ use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 
-use super::rewrites;
+use super::{floats, rewrites};
 
 #[derive(Debug)]
 pub struct Careful;
@@ -34,6 +34,7 @@ impl QueryPlanner for Careful {
     async fn create_physical_plan(&self, plan: &LogicalPlan, state: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
         let plan = plan.clone().transform_up_with_subqueries(operations)?.data;
         let plan = plan.transform_up_with_subqueries(|node| rewrites::in_wider_types(node, sums))?.data;
+        let plan = plan.transform_up_with_subqueries(floats::one_zero)?.data;
         DefaultPhysicalPlanner::default().create_physical_plan(&plan, state).await
     }
 }

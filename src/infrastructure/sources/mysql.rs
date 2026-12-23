@@ -5,11 +5,13 @@ use async_trait::async_trait;
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow};
 use sqlx::{Column as _, Connection, Executor, Row, Statement, TypeInfo};
 
+use super::idle::{Idle, ANSWER};
 use super::*;
 
 #[derive(Debug)]
 pub struct Mysql {
     options: MySqlConnectOptions,
+    idle: Arc<Idle<MySqlConnection>>,
 }
 
 cells!(MySqlRow);
@@ -18,20 +20,64 @@ transaction!(MySqlConnection);
 
 const Q: Dialect = Dialect::Mysql;
 
+const BEGIN: &str = "START TRANSACTION READ ONLY";
+/// The number of the connection, and the settings that change what a query gives.
+const ABOUT: &str = "SELECT CONCAT(CONNECTION_ID()), CONCAT_WS('|', @@sql_mode, @@time_zone, @@character_set_connection, \
+     @@collation_connection, @@character_set_results, @@group_concat_max_len, @@div_precision_increment, @@sql_select_limit)";
+
 impl Mysql {
     pub fn new(url: &str) -> Result<Self, String> {
         let url = match url.strip_prefix("mariadb://") {
             Some(rest) => format!("mysql://{rest}"),
             None => url.to_string(),
         };
-        Ok(Self { options: MySqlConnectOptions::from_str(&url).map_err(sql_error)? })
+        Ok(Self { options: MySqlConnectOptions::from_str(&url).map_err(sql_error)?, idle: Arc::default() })
     }
 
     /// A connection inside a read-only transaction. sqlx already sets the time zone to UTC.
     async fn connect(&self) -> Result<MySqlConnection, String> {
         let mut conn = connecting(MySqlConnection::connect_with(&self.options)).await?;
-        conn.execute("START TRANSACTION READ ONLY").await.map_err(sql_error)?;
+        conn.execute(BEGIN).await.map_err(sql_error)?;
         Ok(conn)
+    }
+
+    /// The same, maybe with a connection that was waiting, and what `ABOUT` says of it.
+    async fn reuse(&self) -> Result<(MySqlConnection, i64, String), String> {
+        let about = |row: MySqlRow| -> Result<(i64, String), String> {
+            let id: String = row.try_get_unchecked(0).map_err(sql_error)?;
+            Ok((id.parse().map_err(|_| "the server gave no connection_id()")?, row.try_get_unchecked(1).map_err(sql_error)?))
+        };
+        if let Some(mut conn) = self.idle.take() {
+            let both = format!("{BEGIN}; {ABOUT}");
+            if let Ok(Ok(row)) = tokio::time::timeout(ANSWER, conn.fetch_one(both.as_str())).await {
+                let (id, settings) = about(row)?;
+                return Ok((conn, id, settings));
+            }
+            self.idle.forget();
+        }
+        let mut conn = self.connect().await?;
+        let (id, settings) = about(conn.fetch_one(ABOUT).await.map_err(sql_error)?)?;
+        Ok((conn, id, settings))
+    }
+
+    /// Ends the transaction now, and keeps the connection if nothing of the query is left in it.
+    fn release(&self, mut conn: MySqlConnection, sql: &str, settings: String) {
+        // Variables of the user, and the number that last_insert_id(n) keeps, can't be cleaned.
+        let traces = sql.contains('@') || sql.to_lowercase().contains("last_insert_id");
+        let idle = self.idle.clone();
+        tokio::spawn(async move {
+            let clean = async {
+                conn.execute("ROLLBACK").await?;
+                conn.execute("DO RELEASE_ALL_LOCKS()").await?;
+                let row = conn.fetch_one(ABOUT).await?;
+                // A function of the user may change them.
+                Ok::<_, sqlx::Error>(row.try_get_unchecked::<String, _>(1)? == settings)
+            };
+            match tokio::time::timeout(ANSWER, clean).await {
+                Ok(Ok(true)) if !traces => idle.keep(conn),
+                _ => drop(conn.close().await),
+            }
+        });
     }
 }
 
@@ -175,9 +221,7 @@ impl Source for Mysql {
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {
-        let mut conn = self.connect().await?;
-        let id: i64 =
-            sqlx::query_scalar("select cast(connection_id() as signed)").fetch_one(&mut conn).await.map_err(sql_error)?;
+        let (mut conn, id, settings) = self.reuse().await?;
         let options = self.options.clone();
         let guard = StopOnDrop(Some(async move {
             if let Ok(mut other) = MySqlConnection::connect_with(&options).await {
@@ -194,7 +238,7 @@ impl Source for Mysql {
         };
         if done {
             guard.finished();
-            let _ = conn.close().await;
+            self.release(conn, sql, settings);
         }
         Ok(())
     }

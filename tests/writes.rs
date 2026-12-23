@@ -371,6 +371,13 @@ async fn on_conflict_and_returning() {
         assert_eq!(got, ["14|D", "15|∅", "3|∅"], "{s}");
         assert_eq!(returned(&e, &format!("delete from {t} where id > 2 returning *")).await, Ok(vec![]), "{s}");
         assert_eq!(rows(&e, &format!("select id from {t} order by id")).await, ["1", "2"], "{s}");
+        // Compared with each row of another database.
+        let sql = format!(
+            "update {t} set n = n where id < 3 returning id, id > all (select c.id from crm.clientes c where c.id < conflito.id)"
+        );
+        let mut got = returned(&e, &sql).await.unwrap_or_else(|e| panic!("{s}: {e}"));
+        got.sort();
+        assert_eq!(got, ["1|true", "2|true"], "{s}");
         // An error leaves everything as it was.
         for (sql, expected) in [
             ("insert into {t} (id, n) values (1, 1), (1, 2) on conflict (id) do update set n = excluded.n", "same row twice"),

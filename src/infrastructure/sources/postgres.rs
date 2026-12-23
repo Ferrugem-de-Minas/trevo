@@ -5,11 +5,13 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow};
 use sqlx::{Column as _, Connection, Executor, Row, Statement};
 
+use super::idle::{Idle, ANSWER};
 use super::*;
 
 #[derive(Debug)]
 pub struct Postgres {
     options: PgConnectOptions,
+    idle: Arc<Idle<PgConnection>>,
 }
 
 cells!(PgRow);
@@ -18,17 +20,50 @@ transaction!(PgConnection);
 
 const Q: Dialect = Dialect::Postgres;
 
+const BEGIN: &str = "BEGIN TRANSACTION READ ONLY";
+const PROCESS: &str = "SELECT pg_backend_pid()";
+
 impl Postgres {
     pub fn new(url: &str) -> Result<Self, String> {
         let options = PgConnectOptions::from_str(url).map_err(sql_error)?.application_name("trevo");
-        Ok(Self { options })
+        Ok(Self { options, idle: Arc::default() })
     }
 
     /// A connection inside a read-only transaction.
     async fn connect(&self) -> Result<PgConnection, String> {
         let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
-        conn.execute("BEGIN TRANSACTION READ ONLY").await.map_err(sql_error)?;
+        conn.execute(BEGIN).await.map_err(sql_error)?;
         Ok(conn)
+    }
+
+    /// The same, maybe with a connection that was waiting, and the number of its process.
+    async fn reuse(&self) -> Result<(PgConnection, i32), String> {
+        if let Some(mut conn) = self.idle.take() {
+            let both = format!("{BEGIN}; {PROCESS}");
+            if let Ok(Ok(row)) = tokio::time::timeout(ANSWER, conn.fetch_one(both.as_str())).await {
+                return Ok((conn, row.try_get(0).map_err(sql_error)?));
+            }
+            self.idle.forget();
+        }
+        let mut conn = self.connect().await?;
+        let row = conn.fetch_one(PROCESS).await.map_err(sql_error)?;
+        Ok((conn, row.try_get(0).map_err(sql_error)?))
+    }
+
+    /// Ends the transaction now, and keeps the connection if nothing of the query is left in it:
+    /// settings, locks and temporary tables that a function of the user may have made.
+    fn release(&self, mut conn: PgConnection) {
+        let idle = self.idle.clone();
+        tokio::spawn(async move {
+            let clean = async {
+                conn.execute("ROLLBACK").await?;
+                conn.execute("DISCARD ALL").await
+            };
+            match tokio::time::timeout(ANSWER, clean).await {
+                Ok(Ok(_)) => idle.keep(conn),
+                _ => drop(conn),
+            }
+        });
     }
 }
 
@@ -161,8 +196,7 @@ impl Source for Postgres {
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {
-        let mut conn = self.connect().await?;
-        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()").fetch_one(&mut conn).await.map_err(sql_error)?;
+        let (mut conn, pid) = self.reuse().await?;
         let options = self.options.clone();
         let guard = StopOnDrop(Some(async move {
             if let Ok(mut other) = PgConnection::connect_with(&options).await {
@@ -180,7 +214,7 @@ impl Source for Postgres {
         };
         if done {
             guard.finished();
-            let _ = conn.close().await;
+            self.release(conn);
         }
         Ok(())
     }

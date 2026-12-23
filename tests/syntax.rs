@@ -532,3 +532,18 @@ async fn what_does_not_fit_is_an_error() {
     let fine = fine.replace("sum(v) - 1", "sum(v - 2)");
     assert_eq!(rows(&e, &fine).await, ["9223372036854775804|3|9223372036854775811|0"]);
 }
+
+/// The sign of a zero doesn't decide an order: the next key does.
+#[tokio::test(flavor = "multi_thread")]
+async fn zeros_are_the_same_in_an_order() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let from = "from (values (-0.0::double precision, 3), (0.0::double precision, 1), (-0.0::double precision, 0)) t(f, i)";
+    for (sql, expected) in [
+        (format!("select i {from} order by f, i"), vec!["0", "1", "3"]),
+        (format!("select i {from} order by f desc, i limit 2"), vec!["0", "1"]),
+        (format!("select rank() over (order by f) {from}"), vec!["1", "1", "1"]),
+        (format!("select array_agg(i order by f, i) {from}"), vec!["[0, 1, 3]"]),
+    ] {
+        assert_eq!(rows(&e, &sql).await, expected, "{sql}");
+    }
+}
