@@ -170,6 +170,10 @@ impl Engine {
         let ctx = SessionContext::new_with_state(state.with_analyzer_rules(rules).build());
         ctx.register_udf(coalesce::function());
         ctx.register_udf(super::moments::function());
+        ctx.register_udaf(super::texts::function());
+        // The name that most databases give to it.
+        let variance = datafusion::functions_aggregate::variance::var_samp_udaf();
+        ctx.register_udaf(variance.as_ref().clone().with_aliases(["variance"]));
         ctx.register_udtf("remote", Arc::new(RemoteFunction(members.clone())));
         external.into_iter().for_each(|f| ctx.register_udf(f.into()));
         // Hash joins need one side in memory. Sort-merge joins are slower, but go to the disk.

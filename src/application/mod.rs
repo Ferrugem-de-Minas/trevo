@@ -22,4 +22,5 @@ mod readings;
 mod rewrites;
 pub mod scan;
 mod syntax;
+mod texts;
 mod writes;

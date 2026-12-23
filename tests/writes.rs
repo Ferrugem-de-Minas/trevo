@@ -233,3 +233,44 @@ async fn an_update_that_changes_nothing_counts_its_rows() {
         assert_eq!(rows(&e, &format!("select count(t) from {t}")).await, ["2"], "{t}");
     }
 }
+
+/// ClickHouse keeps the closest date that it knows, and says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn dates_that_clickhouse_would_change() {
+    let Some(e) = writable().await else { return };
+    let create = "create table datas (id Int32, d Date, d32 Date32, dt DateTime('UTC'), dt6 Nullable(DateTime64(6, 'UTC'))) engine = MergeTree order by id";
+    native(&e, "eventos", &["drop table if exists datas", create]).await;
+    let e = writable().await.unwrap();
+    let t = "eventos.datas";
+    let fine = "insert into eventos.datas values (1, date '1970-01-01', date '1900-01-01', timestamp '2106-02-07 06:28:15', timestamp '1900-01-01 00:00:00'), \
+                (2, date '2149-06-06', date '2299-12-31', timestamp '1970-01-01 00:00:00', timestamp '2299-12-31 23:59:59.999999')";
+    assert_eq!(change(&e, fine).await, Ok(2));
+    let kept = [
+        "1|1970-01-01|1900-01-01|2106-02-07T06:28:15|1900-01-01T00:00:00",
+        "2|2149-06-06|2299-12-31|1970-01-01T00:00:00|2299-12-31T23:59:59.999999",
+    ];
+    let all = "select id, d, d32, cast(dt as timestamp), cast(dt6 as timestamp) from eventos.datas order by id";
+    assert_eq!(rows(&e, all).await, kept);
+    for (column, value) in [
+        ("d", "date '1969-12-31'"),
+        ("d", "date '2149-06-07'"),
+        ("d32", "date '1899-12-31'"),
+        ("d32", "date '2300-01-01'"),
+        ("dt", "timestamp '1969-12-31 23:59:59'"),
+        ("dt", "timestamp '2106-02-07 06:28:16'"),
+        ("dt6", "timestamp '1899-12-31 23:59:59'"),
+    ] {
+        let failed = error(&e, &format!("insert into {t} (id, {column}) values (3, {value})")).await;
+        assert!(failed.contains(&format!("column {column}")) && failed.contains("the date"), "{failed}");
+    }
+    assert_eq!(rows(&e, all).await, kept);
+    // The first one is after 1899, and the last one before 2300.
+    for condition in [
+        "dt6 > timestamp '1899-01-01 00:00:00'",
+        "dt6 < timestamp '2400-01-01 00:00:00'",
+        "d32 > date '1899-01-01'",
+        "d32 < date '2400-01-01'",
+    ] {
+        assert_eq!(rows(&e, &format!("select count(*) from {t} where {condition}")).await, ["2"], "{condition}");
+    }
+}

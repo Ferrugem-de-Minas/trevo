@@ -29,6 +29,7 @@ pub fn refused(error: &str) -> bool {
         "more than one new value for the same row",
         "has no primary key",
         "non UTF-8 data",
+        "the date is outside the years",
     ]
     .iter()
     .any(|known| error.contains(known))
@@ -296,7 +297,7 @@ pub async fn check(judge: &Judge, queries: Vec<Query>, ways: &[(&Engine, Way)], 
     println!("{total} queries, {} that PostgreSQL refuses, {} wrong", failed.len(), wrong.len());
     // Otherwise nothing would be tested.
     assert!(failed.len() * 10 <= total, "{failed:#?}");
-    let some: Vec<String> = wrong.iter().take(12).map(|w| w.to_string()).collect();
+    let some: Vec<String> = wrong.iter().take(show()).map(|w| w.to_string()).collect();
     assert!(wrong.is_empty(), "{} wrong, with TREVO_RANDOM_SEED={}\n{}", wrong.len(), seed(), some.join("\n\n"));
 }
 
@@ -345,4 +346,9 @@ pub async fn changes(judge: &Judge, engine: &Engine, shapes: &[&Shape], targets:
     });
     let wrong = futures::future::join_all(work).await.concat();
     assert!(wrong.is_empty(), "TREVO_RANDOM_SEED={}\n{}", seed(), wrong.join("\n\n"));
+}
+
+/// How many of the wrong ones are shown.
+fn show() -> usize {
+    std::env::var("TREVO_RANDOM_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
 }

@@ -663,10 +663,19 @@ impl<'a> Writer<'a> {
         let id = self.id(from);
         let e = self.expression(from, kind, depth - 1);
         match kind {
-            Int => match self.dice.below(7) {
+            Int => match self.dice.below(10) {
+                7 => {
+                    let part =
+                        self.dice.of(&["year", "month", "day", "hour", "minute", "dow", "doy", "week", "quarter", "epoch"]);
+                    format!("cast(floor(extract({part} from {})) as bigint)", self.column(from, Time))
+                }
+                8 => format!("({} - {})", self.column(from, Date), self.column(from, Date)),
+                9 => format!("strpos({e_text}, 'a')", e_text = self.column(from, Text)),
                 0 => format!("({id} {} {})", self.dice.of(&["+", "-", "*"]), self.id(from)),
                 1 => format!("abs({id})"),
                 2 => format!("({id} % 3)"),
+                // Every number of Oracle is a decimal.
+                3 if self.shapes.iter().any(|s| s.name == "ora") => format!("(cast({id} as int) / 2)"),
                 3 => format!("({id} / 2)"),
                 4 => format!("cast({id} * 2 as int)"),
                 5 => {
@@ -687,7 +696,10 @@ impl<'a> Writer<'a> {
                 1 => format!("abs({e})"),
                 _ => format!("cast({id} as double precision)"),
             },
-            Text => match self.dice.below(9) {
+            Text => match self.dice.below(12) {
+                9 => format!("regexp_replace({e}, '{}', 'x')", self.dice.of(&["a+", "[0-9]", "^.", "(a|b)$", "\\\\"])),
+                10 => format!("regexp_replace({e}, '{}', '-', 'g')", self.dice.of(&["a|b", "[0-9]+", "."])),
+                11 => format!("({e} || {})", self.column(from, Text)),
                 0 => format!("ltrim({e})"),
                 1 => format!("rtrim({e})"),
                 2 => format!("trim({e})"),
@@ -703,7 +715,16 @@ impl<'a> Writer<'a> {
                 0 => format!("cast({} as date)", self.column(from, Time)),
                 _ => format!("cast(cast({} as varchar) as date)", self.column(from, Date)),
             },
-            Time => match self.dice.below(3) {
+            Time => match self.dice.below(5) {
+                3 => {
+                    let step = self.dice.of(&["1 day", "3 months", "1 year", "90 minutes", "1 month 2 days", "36 hours"]);
+                    format!("({} {} interval '{step}')", self.column(from, Time), self.dice.of(&["+", "-"]))
+                }
+                4 => {
+                    let step = self.dice.of(&["1 day", "1 month", "12 hours"]);
+                    // Of whole days, Trevo makes a date and PostgreSQL its midnight.
+                    format!("cast({} {} interval '{step}' as timestamp)", self.column(from, Date), self.dice.of(&["+", "-"]))
+                }
                 0 => format!("cast({} as timestamp)", self.column(from, Date)),
                 1 => format!("date_trunc('{}', {})", self.dice.of(&["hour", "day", "month"]), self.column(from, Time)),
                 _ => format!("cast({} as timestamp)", self.column(from, Zoned)),
@@ -726,7 +747,13 @@ impl<'a> Writer<'a> {
         let kind = kinds[self.dice.below(kinds.len())];
         let c = self.column(from, kind);
         let not = self.dice.of(&["", "not "]);
-        match self.dice.below(12) {
+        match self.dice.below(15) {
+            12 => format!("{c} is {not}distinct from {}", self.column(from, kind)),
+            13 => {
+                let op = self.dice.of(&["~", "~*", "!~", "!~*"]);
+                format!("{} {op} '{}'", self.column(from, Text), self.dice.of(&["a", "^A", "[0-9]+$", "^.$", "é", "a.b", "^$"]))
+            }
+            14 => format!("{} {not}ilike '{}'", self.column(from, Text), self.dice.of(&["a%", "%É%", "ACAO", "_", "%\\\\%"])),
             0 | 1 => {
                 let op = self.dice.of(&["=", "<>", "<", "<=", ">", ">="]);
                 format!("{c} {op} {}", self.constant(kind))
@@ -836,6 +863,29 @@ impl<'a> Writer<'a> {
     }
 
     fn aggregate(&mut self, from: &[Alias]) -> String {
+        let made = match self.dice.below(8) {
+            0 => {
+                let name = self.dice.of(&["stddev", "stddev_pop", "variance", "var_pop"]);
+                format!("{name}(cast({} as double precision))", self.id(from))
+            }
+            1 => {
+                let text = self.column(from, Text);
+                format!(
+                    "string_agg({text}, '{}' order by {text}{})",
+                    self.dice.of(&[",", " / ", ""]),
+                    self.dice.of(&["", " desc"])
+                )
+            }
+            2 => format!("{}({})", self.dice.of(&["bool_and", "bool_or"]), self.column(from, Bool)),
+            _ => self.plain_aggregate(from),
+        };
+        match self.dice.chance(20) {
+            true => format!("{made} filter (where {})", self.condition(from, 0)),
+            false => made,
+        }
+    }
+
+    fn plain_aggregate(&mut self, from: &[Alias]) -> String {
         let number = [Int, Decimal, Float][self.dice.below(3)];
         match self.dice.below(7) {
             0 => format!("sum({})", if number == Int { self.id(from) } else { self.expression(from, number, 1) }),
@@ -887,7 +937,124 @@ impl<'a> Writer<'a> {
         format!("select {distinct}{}{rest}", list.join(", "))
     }
 
+    /// A function over other rows of the result. Where the order matters, the ids make it unique.
+    fn window(&mut self, from: &[Alias]) -> String {
+        let ids = from.iter().map(|a| format!("{}.id", a.name)).collect::<Vec<_>>().join(", ");
+        let kind = [Int, Decimal, Text, Date, Time, Zoned][self.dice.below(6)];
+        let (value, by) = (self.column(from, kind), self.any(from).0);
+        let partition = if self.dice.chance(60) { format!("partition by {by}") } else { String::new() };
+        let first = [Int, Decimal, Text, Date][self.dice.below(4)];
+        let ties = format!("{}{}", self.column(from, first), self.dice.of(&["", " desc", " nulls first", " desc nulls last"]));
+        let unique = format!("{partition} order by {ties}, {ids}");
+        let frame = self.dice.of(&[
+            "",
+            " rows between 1 preceding and 1 following",
+            " rows between unbounded preceding and current row",
+            " rows between current row and unbounded following",
+            " rows between unbounded preceding and unbounded following",
+        ]);
+        match self.dice.below(9) {
+            0 => format!("row_number() over ({unique})"),
+            1 => format!(
+                "{}() over ({partition} order by {ties})",
+                self.dice.of(&["rank", "dense_rank", "percent_rank", "cume_dist"])
+            ),
+            2 => format!("ntile(3) over ({unique})"),
+            3 => format!("{}({value}) over ({unique})", self.dice.of(&["lag", "lead"])),
+            4 => format!("{}({value}, 2) over ({unique})", self.dice.of(&["lag", "lead"])),
+            5 => format!("{}({value}) over ({unique}{frame})", self.dice.of(&["first_value", "last_value", "min", "max"])),
+            6 => format!("nth_value({value}, 2) over ({unique}{frame})"),
+            7 => format!("{} over ({partition})", self.plain_aggregate(from).replace("count(distinct ", "count(")),
+            // Equal rows enter together.
+            _ => format!("sum({}) over ({partition} order by {ties})", self.id(from)),
+        }
+    }
+
+    /// What reports use, and is written less often.
+    fn report(&mut self) -> Query {
+        match self.dice.below(6) {
+            0 | 1 => {
+                let (from, all) = self.from();
+                let only = if self.dice.chance(50) { format!(" where {}", self.condition(&all, 1)) } else { String::new() };
+                let list = [self.id(&all), self.window(&all), self.window(&all)];
+                let sql = Self::select(&list, &format!(" from {from}{only}"), "");
+                match self.dice.chance(30) {
+                    // The first of each group.
+                    true => {
+                        let ids = all.iter().map(|a| format!("{}.id", a.name)).collect::<Vec<_>>().join(", ");
+                        let (by, value) = (self.any(&all).0, self.any(&all).0);
+                        let inner = format!(
+                            "select {value} as c0, row_number() over (partition by {by} order by {ids}) as n from {from}{only}"
+                        );
+                        self.finish(format!("select c0, n from ({inner}) w where n <= 2"), false)
+                    }
+                    false => self.finish(sql, false),
+                }
+            }
+            2 | 3 => {
+                let (from, all) = self.from();
+                let only = if self.dice.chance(50) { format!(" where {}", self.condition(&all, 1)) } else { String::new() };
+                let (a, mut b) = (self.any(&all).0, self.any(&all).0);
+                while a == b {
+                    b = self.any(&all).0;
+                }
+                let by = match self.dice.below(4) {
+                    0 => format!("rollup ({a}, {b})"),
+                    1 => format!("cube ({a}, {b})"),
+                    2 => format!("grouping sets (({a}, {b}), ({b}), ())"),
+                    _ => format!("grouping sets (({a}), ({b}))"),
+                };
+                let mut list = vec![a.clone(), b, self.aggregate(&all)];
+                if self.dice.chance(50) {
+                    list.push(format!("grouping({a})"));
+                }
+                let sql = Self::select(&list, &format!(" from {from}{only} group by {by}"), "");
+                self.finish(sql, false)
+            }
+            4 => {
+                let (first, x) = self.table("x");
+                let (next, y) = self.table("y");
+                let (start, sort) = (self.dice.below(4), self.dice.of(&["union all", "union"]));
+                let (a, b) = (self.column(std::slice::from_ref(&x), Text), self.column(std::slice::from_ref(&y), Text));
+                match self.dice.chance(60) {
+                    true => self.finish(
+                        format!(
+                            "with recursive r as (select x.id as id, 0 as depth, {a} as t from {first} x where x.id <= {start} \
+                             {sort} select y.id as id, r.depth + 1 as depth, {b} as t from {next} y inner join r on y.k = r.id \
+                             where r.depth < 3) select id, depth, t from r"
+                        ),
+                        false,
+                    ),
+                    // The same one twice.
+                    false => self.finish(
+                        format!(
+                            "with r as (select x.id as id, x.k as k, {a} as t from {first} x), s as (select r.k, count(*) as n from r group by r.k) \
+                             select r.id, r.t, s.n, o.t as other from r left join s on r.k = s.k left join r o on o.id = r.k"
+                        ),
+                        false,
+                    ),
+                }
+            }
+            _ => {
+                let (table, x) = self.table("x");
+                let (inner, s) = self.table("s");
+                let kind = [Int, Decimal, Text, Date][self.dice.below(4)];
+                let (c, own) = (self.column(std::slice::from_ref(&s), kind), self.column(std::slice::from_ref(&x), Text));
+                let only = format!("where s.{} = x.{}", self.dice.of(&["id", "k"]), self.dice.of(&["id", "k"]));
+                let (join, end) = [("cross join", ""), ("left join", " on true"), ("inner join", " on true")][self.dice.below(3)];
+                let inside = match self.dice.chance(60) {
+                    true => format!("select count(*) as n, max({c}) as m from {inner} s {only}"),
+                    false => format!("select s.id as n, {c} as m from {inner} s {only}"),
+                };
+                self.finish(format!("select x.id, {own} as t, l.n, l.m from {table} x {join} lateral ({inside}) l{end}"), false)
+            }
+        }
+    }
+
     pub fn query(&mut self) -> Query {
+        if self.dice.chance(25) {
+            return self.report();
+        }
         if self.dice.chance(12) {
             let kinds: Vec<Kind> = (0..1 + self.dice.below(3)).map(|_| COLUMNS[self.dice.below(COLUMNS.len())].1).collect();
             let sides = [0, 1].map(|_| {

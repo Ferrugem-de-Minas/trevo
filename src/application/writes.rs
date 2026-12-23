@@ -137,6 +137,18 @@ fn cell(batch: &RecordBatch, i: usize, row: usize, column: &Column, dialect: Dia
 fn stored(found: &Value, column: &Column, dialect: Dialect) -> std::result::Result<String, String> {
     let sql = storable(found, column.ty(), dialect)?;
     let native = column.native.to_lowercase();
+    if let (Value::Int(v), Dialect::Clickhouse) = (found, dialect) {
+        // The short types would turn what doesn't fit into another date.
+        let inner = native.trim_start_matches("lowcardinality(").trim_start_matches("nullable(");
+        let days = |last: i64| (0..=last).contains(v);
+        let (fits, made) = match inner {
+            t if t.starts_with("datetime64") || t.starts_with("date32") => (true, sql.clone()),
+            t if t.starts_with("datetime") => (days(u32::MAX as i64 * 1_000_000 + 999_999), format!("toDateTime({sql})")),
+            t if t.starts_with("date") => (days(u16::MAX as i64), format!("toDate({sql})")),
+            _ => (true, sql.clone()),
+        };
+        return if fits { Ok(made) } else { Err(format!("the date doesn't fit in a {}", column.native)) };
+    }
     // A constant of bytes is a text for Db2, that these types don't take.
     Ok(match (found, dialect) {
         (Value::Bytes(_), Dialect::Ansi(Ansi::Db2)) if native.contains("blob") => format!("blob({sql})"),

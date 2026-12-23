@@ -280,6 +280,14 @@ async fn what_random_queries_found() {
              from vendas.tipos a join eventos.tipos b on a.id = b.id) w",
             vec!["2"],
         ),
+        // A date with some hours, and with whole days.
+        ("select d + interval '12 hours', d + interval '1 month' from vendas.tipos where id = 1", vec!["2026-02-28T12:00:00|2026-03-28"]),
+        ("select count(*) from vendas.tipos where d + interval '12 hours' > timestamp '2026-02-28 11:00:00'", vec!["1"]),
+        ("select variance(id), var_samp(id) from vendas.tipos", vec!["1.0|1.0"]),
+        (
+            "select string_agg(vc, ',' order by vc), string_agg(vc, ',' order by id), string_agg(vc, ',' order by vc desc) from vendas.tipos",
+            vec!["ABC,abc|abc,ABC|abc,ABC"],
+        ),
         // ClickHouse can't turn the larger number into the type of the decimal.
         ("select count(*) from eventos.tipos where n < u8 or n >= u8", vec!["2"]),
     ] {

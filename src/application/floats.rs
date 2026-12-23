@@ -5,11 +5,12 @@
 //! as in PostgreSQL. A constant is a number that somebody wrote, so it becomes
 //! exactly that decimal.
 //!
-//! A `java.sql.Timestamp` next to a moment with a time zone is decided here too: see `moments`.
+//! A `java.sql.Timestamp` next to a moment with a time zone is decided here too (see
+//! `moments`), and a date plus an interval.
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, ScalarValue};
@@ -133,6 +134,16 @@ fn float(e: Expr, ty: &DataType) -> Expr {
     }
 }
 
+fn whole_days(interval: &Expr) -> bool {
+    match interval {
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(v), _) => v.is_none_or(|v| v.nanoseconds == 0),
+        Expr::Literal(ScalarValue::IntervalDayTime(v), _) => v.is_none_or(|v| v.milliseconds == 0),
+        Expr::Literal(ScalarValue::IntervalYearMonth(_), _) => true,
+        Expr::Negative(e) => whole_days(e),
+        _ => false,
+    }
+}
+
 /// Values that will be compared with each other, or be in the same column.
 fn align(all: &mut [&mut Expr], schema: &DFSchema) -> Result<bool> {
     let types = all.iter().map(|e| e.get_type(schema)).collect::<Result<Vec<_>>>()?;
@@ -193,6 +204,21 @@ fn expression(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         }
         Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nullif" | "greatest" | "least") => {
             align(&mut f.args.iter_mut().collect::<Vec<_>>(), schema)?
+        }
+        // A date plus some hours has an hour. Whole days, months and years give a date.
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus) => {
+            let types = [b.left.get_type(schema)?, b.right.get_type(schema)?];
+            let day = |ty: &DataType| matches!(ty, DataType::Date32 | DataType::Date64);
+            let date = match &types {
+                [date, DataType::Interval(_)] if day(date) && !whole_days(&b.right) => Some(&mut b.left),
+                [DataType::Interval(_), date] if day(date) && !whole_days(&b.left) => Some(&mut b.right),
+                _ => None,
+            };
+            let found = date.is_some();
+            if let Some(date) = date {
+                **date = cast(date.as_ref().clone(), DataType::Timestamp(TimeUnit::Microsecond, None));
+            }
+            found
         }
         // As when it goes into a column with a time zone.
         Expr::Cast(c) if zoned(c.field.data_type()) => match instant(&c.expr) {

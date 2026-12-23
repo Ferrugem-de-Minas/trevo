@@ -53,7 +53,8 @@ pub fn decimal_text(value: i128, scale: i8) -> Option<String> {
 
 /// A constant to store, for any type. An error when the database has no way to write it.
 pub fn storable(value: &Value, ty: ColType, dialect: Dialect) -> Result<String, String> {
-    let range = || "the date is outside the years 1000 to 9999".to_string();
+    let years = if dialect == Clickhouse { "1900 to 2299" } else { "1000 to 9999" };
+    let range = || format!("the date is outside the years {years}");
     Ok(match (value, ty) {
         (Value::Null, _) => "NULL".into(),
         (Value::Int(v), ColType::Bool) => match dialect {
@@ -107,8 +108,13 @@ fn dialect_name(d: Dialect) -> &'static str {
     }
 }
 
+/// ClickHouse turns a date beyond these years into the last one that it knows, in silence.
+fn known(text: String, dialect: Dialect) -> Option<String> {
+    (dialect != Clickhouse || ("1900".."2300").contains(&&text[..4])).then_some(text)
+}
+
 fn date(days: i64, dialect: Dialect) -> Option<String> {
-    let text = date_text(days)?;
+    let text = known(date_text(days)?, dialect)?;
     match dialect {
         Clickhouse => Some(format!("toDate32('{text}')")),
         SqlServer => Some(format!("CAST('{text}' AS date)")),
@@ -121,7 +127,7 @@ fn date(days: i64, dialect: Dialect) -> Option<String> {
 }
 
 fn timestamp(micros: i64, ty: ColType, dialect: Dialect) -> Option<String> {
-    let text = timestamp_text(micros)?;
+    let text = known(timestamp_text(micros)?, dialect)?;
     match dialect {
         Postgres if ty == ColType::TimestampTz => Some(format!("TIMESTAMPTZ '{text}+00'")),
         Clickhouse => Some(format!("toDateTime64('{text}', 6, 'UTC')")),

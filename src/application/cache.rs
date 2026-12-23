@@ -65,16 +65,17 @@ mod tests {
     fn forgets_with_time_and_with_writes() {
         let empty = || Kept { schema: Arc::new(Schema::empty()), batches: vec![] };
         assert!(Cache::new(Duration::ZERO).is_none());
-        let cache = Cache::new(Duration::from_millis(40)).unwrap();
+        let cache = Cache::new(Duration::from_secs(3600)).unwrap();
         let generation = cache.get("a").err().unwrap();
         cache.put("a".into(), generation, empty());
         assert!(cache.get("a").is_ok());
         cache.clear();
         // Read before the write, delivered after it.
         cache.put("a".into(), generation, empty());
-        let generation = cache.get("a").err().unwrap();
-        cache.put("a".into(), generation, empty());
-        std::thread::sleep(Duration::from_millis(60));
         assert!(cache.get("a").is_err());
+        let brief = Cache::new(Duration::from_millis(1)).unwrap();
+        brief.put("a".into(), 0, empty());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(brief.get("a").is_err());
     }
 }
