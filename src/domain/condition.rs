@@ -21,3 +21,13 @@ pub enum Condition {
     IsNull(usize),
     IsNotNull(usize),
 }
+
+impl Condition {
+    /// The conditions that must all be true.
+    pub fn all_of(&self) -> &[Condition] {
+        match self {
+            Condition::And(all) => all,
+            one => std::slice::from_ref(one),
+        }
+    }
+}

@@ -122,6 +122,17 @@ impl Source for Remembered {
         self.inner.stream(request, columns, out).await
     }
 
+    async fn stream_table(
+        &self,
+        table: &Table,
+        request: &str,
+        filtered: bool,
+        columns: &[Column],
+        out: Batches,
+    ) -> Result<(), String> {
+        self.inner.stream_table(table, request, filtered, columns, out).await
+    }
+
     async fn estimate_rows(&self, table: &Table) -> Option<u64> {
         self.inner.estimate_rows(table).await
     }

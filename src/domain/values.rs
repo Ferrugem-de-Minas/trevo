@@ -1,5 +1,6 @@
 //! How rows of any database become Arrow, and Arrow rows become values again.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion::arrow::array::*;
@@ -12,8 +13,8 @@ use super::types::{arrow_schema, ColType, Column};
 pub trait Cells {
     fn int(&self, i: usize) -> Result<Option<i64>, String>;
     fn float(&self, i: usize) -> Result<Option<f64>, String>;
-    fn text(&self, i: usize) -> Result<Option<String>, String>;
-    fn bytes(&self, i: usize) -> Result<Option<Vec<u8>>, String>;
+    fn text(&self, i: usize) -> Result<Option<Cow<'_, str>>, String>;
+    fn bytes(&self, i: usize) -> Result<Option<Cow<'_, [u8]>>, String>;
 }
 
 enum Builder {
@@ -183,17 +184,17 @@ impl Cells for Vec<Value> {
             other => Err(format!("expected a number and got {other:?}")),
         }
     }
-    fn text(&self, i: usize) -> Result<Option<String>, String> {
+    fn text(&self, i: usize) -> Result<Option<Cow<'_, str>>, String> {
         match &self[i] {
             Value::Null => Ok(None),
-            Value::Text(v) => Ok(Some(v.clone())),
+            Value::Text(v) => Ok(Some(Cow::Borrowed(v))),
             other => Err(format!("expected text and got {other:?}")),
         }
     }
-    fn bytes(&self, i: usize) -> Result<Option<Vec<u8>>, String> {
+    fn bytes(&self, i: usize) -> Result<Option<Cow<'_, [u8]>>, String> {
         match &self[i] {
             Value::Null => Ok(None),
-            Value::Bytes(v) => Ok(Some(v.clone())),
+            Value::Bytes(v) => Ok(Some(Cow::Borrowed(v))),
             other => Err(format!("expected bytes and got {other:?}")),
         }
     }
@@ -202,6 +203,7 @@ impl Cells for Vec<Value> {
 /// Reads "-12.345" as an integer of `scale` decimals, rounding half away from zero.
 pub fn parse_decimal(text: &str, precision: u8, scale: i8) -> Result<i256, String> {
     let bad = || format!("the value {text} is not a decimal number Trevo can represent; read this column as text with remote()");
+    let too_long = || format!("the value {text} has more digits than numeric({precision},{scale}) holds");
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -211,12 +213,23 @@ pub fn parse_decimal(text: &str, precision: u8, scale: i8) -> Result<i256, Strin
         return Err(bad());
     }
     let scale = scale.max(0) as usize;
+    // Enough for almost every value, and much faster than going through a text.
+    if int.len() + scale <= 38 {
+        let digit = |n: i128, d: &u8| n * 10 + (d - b'0') as i128;
+        let kept = frac.as_bytes().iter().chain(std::iter::repeat(&b'0')).take(scale);
+        let value = int.as_bytes().iter().chain(kept).fold(0, digit);
+        if value >= 10i128.pow(precision.min(38) as u32) {
+            return Err(too_long());
+        }
+        let value = value + frac.as_bytes().get(scale).is_some_and(|d| *d >= b'5') as i128;
+        return Ok(i256::from_i128(if negative { -value } else { value }));
+    }
     let kept = &frac[..frac.len().min(scale)];
     let round_up = frac.as_bytes().get(scale).is_some_and(|d| *d >= b'5');
     let unscaled = format!("{int}{kept:0<scale$}");
     let unscaled = unscaled.trim_start_matches('0');
     if unscaled.len() > precision as usize {
-        return Err(format!("the value {text} has more digits than numeric({precision},{scale}) holds"));
+        return Err(too_long());
     }
     let mut value = if unscaled.is_empty() { i256::ZERO } else { i256::from_string(unscaled).ok_or_else(bad)? };
     if round_up {
@@ -231,7 +244,7 @@ mod tests {
 
     #[test]
     fn decimals() {
-        let p = |t, p, s| parse_decimal(t, p, s).map(|v| v.to_string());
+        let p = |t: &str, p, s| parse_decimal(t, p, s).map(|v| v.to_string());
         assert_eq!(p("12.3", 10, 2).unwrap(), "1230");
         assert_eq!(p("-0.005", 10, 2).unwrap(), "-1");
         assert_eq!(p("0.004", 10, 2).unwrap(), "0");
@@ -239,6 +252,14 @@ mod tests {
         assert_eq!(p("0", 10, 2).unwrap(), "0");
         assert_eq!(p("18446744073709551615", 20, 0).unwrap(), "18446744073709551615");
         assert!(p("123", 2, 0).is_err());
+        let nines = "9".repeat(38);
+        for (precision, scale) in [(38, 0), (76, 20)] {
+            assert_eq!(p(&nines, precision, scale).unwrap(), nines.clone() + &"0".repeat(scale as usize));
+            assert_eq!(p(&format!("-{nines}"), precision, scale).unwrap(), format!("-{nines}{}", "0".repeat(scale as usize)));
+        }
+        assert!(p(&format!("1{nines}"), 38, 0).is_err());
+        assert_eq!(p("000000000000000000000000000000000000000000007.5", 10, 1).unwrap(), "75");
+        assert_eq!(p(".5", 10, 1).unwrap(), "5");
         for t in ["NaN", "Infinity", "", "-", "1e5", "1.2.3"] {
             assert!(p(t, 10, 2).is_err(), "{t}");
         }

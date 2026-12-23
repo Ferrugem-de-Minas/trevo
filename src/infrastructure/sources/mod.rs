@@ -1,6 +1,7 @@
 //! One adapter per kind of database, all behind the `Source` port.
 
 mod clickhouse;
+mod copied;
 mod files;
 mod foreign;
 mod idle;
@@ -252,11 +253,13 @@ macro_rules! cells {
             fn float(&self, i: usize) -> Result<Option<f64>, String> {
                 sqlx::Row::try_get_unchecked(self, i).map_err(|e| e.to_string())
             }
-            fn text(&self, i: usize) -> Result<Option<String>, String> {
-                sqlx::Row::try_get_unchecked(self, i).map_err(|e| e.to_string())
+            fn text(&self, i: usize) -> Result<Option<std::borrow::Cow<'_, str>>, String> {
+                let text = sqlx::Row::try_get_unchecked::<Option<&str>, _>(self, i).map_err(|e| e.to_string())?;
+                Ok(text.map(std::borrow::Cow::Borrowed))
             }
-            fn bytes(&self, i: usize) -> Result<Option<Vec<u8>>, String> {
-                sqlx::Row::try_get_unchecked(self, i).map_err(|e| e.to_string())
+            fn bytes(&self, i: usize) -> Result<Option<std::borrow::Cow<'_, [u8]>>, String> {
+                let bytes = sqlx::Row::try_get_unchecked::<Option<&[u8]>, _>(self, i).map_err(|e| e.to_string())?;
+                Ok(bytes.map(std::borrow::Cow::Borrowed))
             }
         }
     };

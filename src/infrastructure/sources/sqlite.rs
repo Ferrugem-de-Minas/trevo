@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -61,11 +62,11 @@ impl Cells for SqliteRow {
             other => Err(mismatch("a number", other)),
         }
     }
-    fn text(&self, i: usize) -> Result<Option<String>, String> {
-        get(self, i)
+    fn text(&self, i: usize) -> Result<Option<Cow<'_, str>>, String> {
+        Ok(get::<String>(self, i)?.map(Cow::Owned))
     }
-    fn bytes(&self, i: usize) -> Result<Option<Vec<u8>>, String> {
-        get(self, i)
+    fn bytes(&self, i: usize) -> Result<Option<Cow<'_, [u8]>>, String> {
+        Ok(get::<Vec<u8>>(self, i)?.map(Cow::Owned))
     }
 }
 

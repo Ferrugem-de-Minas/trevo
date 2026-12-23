@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -29,6 +30,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Par
 use super::kept::{self, KeptTable};
 use super::ports::Source;
 use super::scan::Scan;
+use crate::domain::condition::{Condition, Op};
 use crate::domain::types::{arrow_schema, ColType, Column, Mapping, Table};
 
 /// A configured source, connected or not.
@@ -281,6 +283,7 @@ impl TableProvider for RemoteTable {
             rows,
             limit,
             filters: vec![],
+            unordered: Arc::default(),
             sent: Arc::default(),
             metrics: ExecutionPlanMetricsSet::new(),
             properties: Arc::new(PlanProperties::new(
@@ -307,6 +310,8 @@ pub struct RemoteExec {
     pub rows: Option<u64>,
     pub limit: Option<usize>,
     pub filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// Whether the rows may arrive in any order (`unordered`).
+    pub unordered: Arc<AtomicBool>,
     /// The SQL that was sent, for EXPLAIN ANALYZE.
     sent: Arc<Mutex<Option<String>>>,
     metrics: ExecutionPlanMetricsSet,
@@ -320,6 +325,17 @@ impl RemoteExec {
 
     pub fn request(&self) -> String {
         self.source.request(&self.scan(&self.filters))
+    }
+
+    /// The table, when it may be worth reading it in parts: not for a few rows of it.
+    fn whole(&self) -> Option<&Table> {
+        let table = self.table.as_deref().filter(|t| !t.is_view && self.limit.is_none())?;
+        let few = |c: &Condition| match c {
+            Condition::Compare(i, Op::Eq, _) | Condition::In(i, _) => self.columns.get(*i).is_some_and(|c| c.pk.is_some()),
+            _ => false,
+        };
+        let any = self.unordered.load(Ordering::Relaxed);
+        (any && !self.scan(&self.filters).conditions().iter().any(|c| c.all_of().iter().any(few))).then_some(table)
     }
 
     /// Whether the condition reaches the source, or only Trevo applies it.
@@ -424,7 +440,14 @@ impl ExecutionPlan for RemoteExec {
             let scan = node.clone();
             stream.spawn(async move {
                 let columns = if scan.columns.is_empty() { vec![one()] } else { scan.columns.clone() };
-                let result = scan.source.stream(&sql, &columns, out).await;
+                let result = match scan.whole() {
+                    Some(table) => {
+                        // The conditions come at the end.
+                        let filtered = sql.len() > scan.source.request(&scan.scan(&[])).len();
+                        scan.source.stream_table(table, &sql, filtered, &columns, out).await
+                    }
+                    None => scan.source.stream(&sql, &columns, out).await,
+                };
                 result.map_err(|e| exec_datafusion_err!("source {}: {e}", scan.origin))
             });
             let (schema, inner) = (node.schema.clone(), stream.build());

@@ -105,17 +105,17 @@ With `cache_seconds = 60` at the top of the file, repeating a query within a min
 
 [UnityJDBC](https://www.unityjdbc.com) is a commercial driver with the same purpose. Time of each query in milliseconds, so less is better:
 
-| Query | Trevo 0.4.5 | UnityJDBC 4.4 |
+| Query | Trevo 0.4.6 | UnityJDBC 4.4 |
 | --- | ---: | ---: |
-| `in (select …)` over the other database | **23** | 669 |
-| Join that needs 500 of the 100,000 customers | **25** | 383 |
-| Join of 3 tables | **30** | 456 |
-| The 50 largest orders, with the customer | **515** | 1,918 |
-| Join of 1 million rows, grouped | **515** | 1,800 |
-| Group in a single database | 68 | 66 |
-| Join that gives 10 rows | 3.3 | **2.4** |
-| One row by its key | 2.2 | **1.4** |
-| Opening the connection | 600 to 1,400 | **about 110** |
+| `in (select …)` over the other database | **23** | 668 |
+| Join that needs 500 of the 100,000 customers | **27** | 385 |
+| Join of 3 tables | **31** | 464 |
+| The 50 largest orders, with the customer | **190** | 1,916 |
+| Join of 1 million rows, grouped | **193** | 1,814 |
+| Group in a single database | 68 | 68 |
+| Join that gives 10 rows | 4.0 | **2.1** |
+| One row by its key | 2.0 | **1.3** |
+| Opening the connection | 500 to 1,200 | **about 130** |
 
 For a program that makes thousands of tiny queries, or that opens a connection for each one, UnityJDBC is faster.
 
@@ -273,6 +273,8 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 - Each table is read in its own transaction, so a query across databases doesn't see all of them at the same instant.
 - A connection to PostgreSQL, MySQL or MariaDB waits up to 30 seconds for the next query, at most 4 in each source, outside any
   transaction. Until then the database counts them as connected.
+- A PostgreSQL table (14 or newer) with more than 100,000 rows, that a join, a group or a sort needs whole, is read in parts through up to
+  4 connections, all seeing the same moment of it. If the server has no room for more, one reads everything.
 - Tables and columns are read when the connection opens. Reconnect, or call `refresh`, to see new ones. With
   `tables_file = "/home/ana/.cache/tables.json"`, at the top of the file, they are kept there and the next connection opens without asking the databases.
 - Trevo uses up to 1 GB of memory. A join that needs more goes to the disk, which is slower; change the limit with

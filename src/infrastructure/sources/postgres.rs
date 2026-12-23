@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow};
@@ -8,10 +9,12 @@ use sqlx::{Column as _, Connection, Executor, Row, Statement};
 use super::idle::{Idle, ANSWER};
 use super::*;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Postgres {
     options: PgConnectOptions,
     idle: Arc<Idle<PgConnection>>,
+    /// Some servers speak like PostgreSQL but don't copy rows.
+    no_copy: Arc<AtomicBool>,
 }
 
 cells!(PgRow);
@@ -20,13 +23,13 @@ transaction!(PgConnection);
 
 const Q: Dialect = Dialect::Postgres;
 
-const BEGIN: &str = "BEGIN TRANSACTION READ ONLY";
+const BEGIN: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 const PROCESS: &str = "SELECT pg_backend_pid()";
 
 impl Postgres {
     pub fn new(url: &str) -> Result<Self, String> {
         let options = PgConnectOptions::from_str(url).map_err(sql_error)?.application_name("trevo");
-        Ok(Self { options, idle: Arc::default() })
+        Ok(Self { options, idle: Arc::default(), no_copy: Arc::default() })
     }
 
     /// A connection inside a read-only transaction.
@@ -36,18 +39,26 @@ impl Postgres {
         Ok(conn)
     }
 
-    /// The same, maybe with a connection that was waiting, and the number of its process.
-    async fn reuse(&self) -> Result<(PgConnection, i32), String> {
+    /// The same, maybe with a connection that was waiting. `snapshot` is what it must see.
+    async fn reuse(&self, snapshot: Option<&str>) -> Result<Reader, String> {
+        let see = snapshot.map(|s| format!("SET TRANSACTION SNAPSHOT '{s}'; ")).unwrap_or_default();
+        let start = format!("{BEGIN}; {see}{PROCESS}");
+        // Without preparing anything, the numbers come as text.
+        let pid = |row: PgRow| -> Result<i32, String> {
+            row.try_get_unchecked::<&str, _>(0)
+                .map_err(sql_error)?
+                .parse()
+                .map_err(|_| "the server gave no pg_backend_pid()".into())
+        };
         if let Some(mut conn) = self.idle.take() {
-            let both = format!("{BEGIN}; {PROCESS}");
-            if let Ok(Ok(row)) = tokio::time::timeout(ANSWER, conn.fetch_one(both.as_str())).await {
-                return Ok((conn, row.try_get(0).map_err(sql_error)?));
+            if let Ok(Ok(row)) = tokio::time::timeout(ANSWER, conn.fetch_one(start.as_str())).await {
+                return Ok(Reader { conn, pid: pid(row)? });
             }
             self.idle.forget();
         }
-        let mut conn = self.connect().await?;
-        let row = conn.fetch_one(PROCESS).await.map_err(sql_error)?;
-        Ok((conn, row.try_get(0).map_err(sql_error)?))
+        let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
+        let row = conn.fetch_one(start.as_str()).await.map_err(sql_error)?;
+        Ok(Reader { conn, pid: pid(row)? })
     }
 
     /// Ends the transaction now, and keeps the connection if nothing of the query is left in it:
@@ -196,26 +207,217 @@ impl Source for Postgres {
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {
-        let (mut conn, pid) = self.reuse().await?;
-        let options = self.options.clone();
-        let guard = StopOnDrop(Some(async move {
+        let reader = self.reuse(None).await?;
+        self.whole(reader, sql, columns, &out).await
+    }
+
+    async fn stream_table(
+        &self,
+        table: &Table,
+        request: &str,
+        filtered: bool,
+        columns: &[Column],
+        out: Batches,
+    ) -> Result<(), String> {
+        if table.rows.is_none_or(|n| n < MANY) || self.no_copy.load(Ordering::Relaxed) {
+            return self.stream(request, columns, out).await;
+        }
+        let mut reader = self.reuse(None).await?;
+        match reader.divide(table, request).await {
+            Ok(Some((snapshot, pages))) => {
+                match self.parts(reader, &snapshot, pages, (request, filtered), columns, &out).await? {
+                    true => Ok(()),
+                    false => self.stream(request, columns, out).await,
+                }
+            }
+            Ok(None) => self.whole(reader, request, columns, &out).await,
+            // The transaction can't go on, but this was only to go faster.
+            Err(_) => {
+                drop(reader);
+                self.stream(request, columns, out).await
+            }
+        }
+    }
+}
+
+/// From how many rows it is worth reading a table in parts.
+const MANY: u64 = 100_000;
+/// How many read it at the same time.
+const READERS: usize = 4;
+/// The least that a part has: 8 MB, with the usual size of a page.
+const PART: u64 = 1024;
+
+/// A connection inside a read-only transaction, and the number of its process.
+struct Reader {
+    conn: PgConnection,
+    pid: i32,
+}
+
+impl Reader {
+    /// How many pages the table has, if it can be read in parts, and the name of what this
+    /// transaction sees, for others to see the same.
+    async fn divide(&mut self, table: &Table, request: &str) -> sqlx::Result<Option<(String, u64)>> {
+        let text = |t: &str| format!("'{}'", t.replace('\'', "''"));
+        // PostgreSQL finds a range of pages by itself since the version 14. With security by
+        // row, it might read the whole table for each part.
+        let pages = format!(
+            "SELECT pg_relation_size(c.oid) / current_setting('block_size')::int8 FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am a ON a.oid = c.relam \
+             WHERE n.nspname = {} AND c.relname = {} AND a.amname = 'heap' AND NOT c.relrowsecurity \
+             AND current_setting('server_version_num')::int >= 140000",
+            text(&table.schema),
+            text(&table.name)
+        );
+        // The statements go together, to not wait for the network twice.
+        let rows = self.conn.fetch_all(format!("{pages}; EXPLAIN (FORMAT JSON) {request}").as_str()).await?;
+        let [pages, plan] = &rows[..] else { return Ok(None) };
+        let pages = pages.try_get_unchecked::<&str, _>(0)?.parse().unwrap_or(0);
+        let plan: serde_json::Value = serde_json::from_str(plan.try_get_unchecked(0)?).unwrap_or_default();
+        let mut plan = &plan[0]["Plan"];
+        if plan["Node Type"] == "Gather" {
+            plan = &plan["Plans"][0];
+        }
+        // Another plan is one that knows how to find few rows, or a table made of others.
+        let all = plan["Node Type"] == "Seq Scan" && plan["Relation Name"] == table.name.as_str();
+        if !all || pages < 2 * PART || plan["Plan Rows"].as_f64().is_none_or(|n| n < MANY as f64) {
+            return Ok(None);
+        }
+        let snapshot = self.conn.fetch_one("SELECT pg_export_snapshot()").await?.try_get(0)?;
+        Ok(Some((snapshot, pages)))
+    }
+}
+
+enum Copy {
+    /// Whether the receiver took everything.
+    Done(bool),
+    /// The server didn't start. Nothing was read.
+    Refused(sqlx::Error),
+}
+
+impl Postgres {
+    /// Every row, through one connection.
+    async fn whole(&self, mut reader: Reader, sql: &str, columns: &[Column], out: &Batches) -> Result<(), String> {
+        let mut refused = false;
+        if !self.no_copy.load(Ordering::Relaxed) {
+            let guard = self.guard(&reader);
+            match copy(&mut reader, sql, columns, out).await {
+                Ok(Copy::Done(all)) => {
+                    if all {
+                        guard.finished();
+                        self.release(reader.conn);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    // The server already knows, or the connection is gone.
+                    guard.finished();
+                    return Err(e);
+                }
+                Ok(Copy::Refused(_)) => guard.finished(),
+            }
+            refused = true;
+            reader = self.reuse(None).await?;
+        }
+        let guard = self.guard(&reader);
+        // If the query is what is wrong, this gives the reason.
+        let done = pump(sqlx::query(sql).persistent(false).fetch(&mut reader.conn), columns, out).await;
+        if done != Ok(false) {
+            guard.finished();
+        }
+        if done? {
+            self.release(reader.conn);
+        }
+        if refused {
+            self.no_copy.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// The table in parts, through a few connections that see the same moment of it.
+    /// `Ok(false)` when the server refused to copy and nothing was read.
+    async fn parts(
+        &self,
+        first: Reader,
+        snapshot: &str,
+        pages: u64,
+        (request, filtered): (&str, bool),
+        columns: &[Column],
+        out: &Batches,
+    ) -> Result<bool, String> {
+        // Each one takes another part when it ends. None waits long for the last.
+        let size = PART.max(pages / 64);
+        let more = if filtered { "AND" } else { "WHERE" };
+        let part = move |from: u64| match from + size < pages {
+            true => format!("{more} ctid >= '({from},0)'::tid AND ctid < '({},0)'::tid", from + size),
+            // The table may have grown.
+            false => format!("{more} ctid >= '({from},0)'::tid"),
+        };
+        let parts: Vec<String> = (0..pages).step_by(size as usize).map(|from| format!("{request} {}", part(from))).collect();
+        let work = Arc::new((parts, AtomicUsize::new(0), AtomicBool::new(false)));
+        let columns: Arc<[Column]> = columns.into();
+        // Dropping them stops all.
+        let mut readers = tokio::task::JoinSet::new();
+        let mut first = Some(first);
+        for _ in 0..READERS.min(work.0.len()) {
+            let (source, work, columns, out) = (self.clone(), work.clone(), columns.clone(), out.clone());
+            let (reader, snapshot) = (first.take(), snapshot.to_string());
+            readers.spawn(async move {
+                let mut reader = match reader {
+                    Some(reader) => reader,
+                    // Without room for one more connection, the others do its work.
+                    None => match source.reuse(Some(&snapshot)).await {
+                        Ok(reader) => reader,
+                        Err(_) => return Ok(None),
+                    },
+                };
+                let guard = source.guard(&reader);
+                while let Some(sql) = work.0.get(work.1.fetch_add(1, Ordering::Relaxed)) {
+                    let error = match copy(&mut reader, sql, &columns, &out).await {
+                        Ok(Copy::Done(true)) => {
+                            work.2.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                        Ok(Copy::Done(false)) => return Ok(None),
+                        Ok(Copy::Refused(e)) => {
+                            guard.finished();
+                            return Ok(Some(sql_error(e)));
+                        }
+                        Err(e) => e,
+                    };
+                    guard.finished();
+                    return Err(error);
+                }
+                guard.finished();
+                source.release(reader.conn);
+                Ok::<_, String>(None)
+            });
+        }
+        let mut refused = None;
+        while let Some(done) = readers.join_next().await {
+            refused = done.map_err(|e| e.to_string())??.or(refused);
+        }
+        match refused {
+            Some(e) if work.2.load(Ordering::Relaxed) => Err(e),
+            refused => Ok(refused.is_none()),
+        }
+    }
+
+    /// Asks the server to stop what the connection is doing, unless it is told that it finished.
+    fn guard(&self, reader: &Reader) -> StopOnDrop<impl std::future::Future<Output = ()> + Send + 'static> {
+        let (options, pid) = (self.options.clone(), reader.pid);
+        StopOnDrop(Some(async move {
             if let Ok(mut other) = PgConnection::connect_with(&options).await {
                 let _ = sqlx::query("select pg_cancel_backend($1)").bind(pid).execute(&mut other).await;
                 let _ = other.close().await;
             }
-        }));
-        let done = match pump(sqlx::query(sql).persistent(false).fetch(&mut conn), columns, &out).await {
-            Ok(done) => done,
-            Err(e) => {
-                // The server already knows, or the connection is gone.
-                guard.finished();
-                return Err(e);
-            }
-        };
-        if done {
-            guard.finished();
-            self.release(conn);
-        }
-        Ok(())
+        }))
+    }
+}
+
+async fn copy(reader: &mut Reader, sql: &str, columns: &[Column], out: &Batches) -> Result<Copy, String> {
+    match reader.conn.copy_out_raw(&format!("COPY ({sql}) TO STDOUT (FORMAT binary)")).await {
+        Ok(parts) => copied::pump(parts, columns, out).await.map(Copy::Done),
+        Err(e @ sqlx::Error::Io(_)) => Err(sql_error(e)),
+        Err(e) => Ok(Copy::Refused(e)),
     }
 }

@@ -161,6 +161,19 @@ pub trait Source: Send + Sync + std::fmt::Debug {
     /// Runs a `request`, which gives the `select` of each column, in order.
     async fn stream(&self, request: &str, columns: &[Column], out: Batches) -> Result<(), String>;
 
+    /// The same, when the `request` takes rows straight from a table, and in any order: the
+    /// source may read it in parts. `filtered` tells whether the request ends in a WHERE.
+    async fn stream_table(
+        &self,
+        _table: &Table,
+        request: &str,
+        _filtered: bool,
+        columns: &[Column],
+        out: Batches,
+    ) -> Result<(), String> {
+        self.stream(request, columns, out).await
+    }
+
     /// A quick guess of the size of a table that `tables` could not tell.
     async fn estimate_rows(&self, _table: &Table) -> Option<u64> {
         None

@@ -105,17 +105,17 @@ where np('p', 'detalhes ? ''cor''')
 
 O [UnityJDBC](https://www.unityjdbc.com) é um driver comercial com o mesmo objetivo. Tempo de cada consulta em milissegundos, então menos é melhor:
 
-| Consulta | Trevo 0.4.5 | UnityJDBC 4.4 |
+| Consulta | Trevo 0.4.6 | UnityJDBC 4.4 |
 | --- | ---: | ---: |
-| `in (select …)` sobre o outro banco | **23** | 669 |
-| Join que precisa de 500 dos 100 mil clientes | **25** | 383 |
-| Join de 3 tabelas | **30** | 456 |
-| Os 50 maiores pedidos, com o cliente | **515** | 1.918 |
-| Join de 1 milhão de linhas, agrupado | **515** | 1.800 |
-| Agrupar em um banco só | 68 | 66 |
-| Join que devolve 10 linhas | 3,3 | **2,4** |
-| Uma linha pela chave | 2,2 | **1,4** |
-| Abrir a conexão | 600 a 1.400 | **cerca de 110** |
+| `in (select …)` sobre o outro banco | **23** | 668 |
+| Join que precisa de 500 dos 100 mil clientes | **27** | 385 |
+| Join de 3 tabelas | **31** | 464 |
+| Os 50 maiores pedidos, com o cliente | **190** | 1.916 |
+| Join de 1 milhão de linhas, agrupado | **193** | 1.814 |
+| Agrupar em um banco só | 68 | 68 |
+| Join que devolve 10 linhas | 4,0 | **2,1** |
+| Uma linha pela chave | 2,0 | **1,3** |
+| Abrir a conexão | 500 a 1.200 | **cerca de 130** |
 
 Para um programa que faz milhares de consultas minúsculas, ou que abre uma conexão para cada uma, o UnityJDBC é mais rápido.
 
@@ -273,6 +273,8 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
 - Cada tabela é lida na sua própria transação, então uma consulta entre bancos não vê todos no mesmo instante.
 - Uma conexão com PostgreSQL, MySQL ou MariaDB espera até 30 segundos pela próxima consulta, no máximo 4 em cada fonte, fora de
   qualquer transação. Até lá, o banco as conta como conectadas.
+- Uma tabela do PostgreSQL (14 ou mais novo) com mais de 100 mil linhas, que um join, um agrupamento ou uma ordenação precise inteira, é lida em partes
+  por até 4 conexões, todas vendo o mesmo instante dela. Se o servidor não tiver lugar para mais, uma só lê tudo.
 - As tabelas e colunas são lidas ao abrir a conexão. Reconecte, ou chame `refresh`, para ver as novas. Com
   `tables_file = "/home/ana/.cache/tabelas.json"`, no começo do arquivo, elas ficam guardadas ali e a próxima conexão abre sem perguntar aos bancos.
 - O Trevo usa até 1 GB de memória. Um join que precisa de mais vai para o disco, o que é mais lento; mude o limite com
