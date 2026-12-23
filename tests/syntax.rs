@@ -296,6 +296,26 @@ async fn what_random_queries_found() {
         ),
         // Rounded, not cut.
         ("select avg(cast(t.n as decimal(9, 3))) over () from (values (1), (1), (0.675)) t(n) limit 1", vec!["0.8916667"]),
+        // Two subqueries that only differ in what the source does.
+        ("select id from vendas.tipos where d <> any (select s.d from vendas.tipos s) order by id", vec!["1", "2"]),
+        (
+            "select id, case when d <> (select min(d) from vendas.tipos) then (select min(d) from vendas.tipos) \
+             when d <> (select max(d) from vendas.tipos) then (select max(d) from vendas.tipos) end from vendas.tipos order by id",
+            vec!["1|1900-01-01", "2|2026-02-28", "3|∅"],
+        ),
+        // The column that both sides share comes from the one that has the row.
+        ("select id, a.t from (values (1, 'x'), (2, 'y')) a(id, t) right join vendas.tipos using (id) order by id", vec!["1|x", "2|y", "3|∅"]),
+        ("select * from (values (9, 'x'), (2, 'y')) a(id, t) natural full join (select id, i2 from vendas.tipos) b order by id", vec!["1|∅|7", "2|y|-7", "3|∅|∅", "9|x|∅"]),
+        (
+            "select id, count(*) from vendas.tipos a join crm.tipos b using (id) left join eventos.tipos c using (id) \
+             where id < 3 group by id order by id",
+            vec!["1|1", "2|1"],
+        ),
+        // A time has microseconds, whoever wrote it.
+        ("select id from vendas.tipos where t = cast('13:14:15.123456' as time)", vec!["1"]),
+        ("select id from vendas.tipos where t in (select cast(ts as time) from vendas.tipos)", vec!["1"]),
+        // What ANY takes is also in the condition.
+        ("select id from vendas.tipos x where id >= any (select s.id from crm.tipos s where s.id > x.id - 1) order by id", vec!["1", "2", "3"]),
         // ClickHouse can't turn the larger number into the type of the decimal.
         ("select count(*) from eventos.tipos where n < u8 or n >= u8", vec!["2"]),
     ] {
@@ -317,4 +337,94 @@ async fn what_random_queries_found() {
             assert_eq!(common::text(&got), [expected], "{sql}");
         }
     }
+}
+
+/// `x op any (select …)` and `all`, with NULLs and with no rows at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn compared_with_any_and_all() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let x = "(values (1), (2), (3), (cast(null as int))) t(x)";
+    let some = "(select y from (values (1), (3)) s(y))";
+    let holes = "(select y from (values (1), (3), (cast(null as int))) s(y))";
+    let none = "(select y from (values (1)) s(y) where y > 5)";
+    for (condition, expected) in [
+        (format!("x <> any {some}"), "true true true null"),
+        (format!("x < any {some}"), "true true false null"),
+        (format!("x >= any {some}"), "true true true null"),
+        (format!("x = any {some}"), "true false true null"),
+        (format!("x <> all {some}"), "false true false null"),
+        (format!("x <= all {some}"), "true false false null"),
+        (format!("x > all {some}"), "false false false null"),
+        (format!("x = all {some}"), "false false false null"),
+        (format!("x <> any {holes}"), "true true true null"),
+        (format!("x < any {holes}"), "true true null null"),
+        (format!("x <= all {holes}"), "null false false null"),
+        (format!("x < any {none}"), "false false false false"),
+        (format!("x < all {none}"), "true true true true"),
+        (
+            "x <> (select min(y) from (values (1), (3)) s(y)) or x <> (select max(y) from (values (1), (3)) s(y))".into(),
+            "true true true null",
+        ),
+    ] {
+        let shown = format!("select coalesce(cast({condition} as varchar), 'null') from {x} order by x nulls last");
+        let got = rows(&e, &shown).await;
+        assert_eq!(got.join(" "), expected, "{condition}");
+        let kept = rows(&e, &format!("select x from {x} where {condition}")).await;
+        assert_eq!(kept.len(), expected.matches("true").count(), "where {condition}");
+    }
+}
+
+/// `(select …)` as a value of each row, which the planner only takes when it is
+/// aggregated and its conditions are all `=`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subquery_as_a_value() {
+    let (Some(e), Some(apart)) =
+        (configured(str::to_string).await, configured(|toml| format!("run_at_source = false\n{toml}")).await)
+    else {
+        return;
+    };
+    for (value, expected) in [
+        ("select c.vc from vendas.tipos c where c.id = p.id", "abc ABC ∅ ∅"),
+        ("select c.nome from crm.clientes c where c.id = p.id and p.id < 3", "Ana ana ∅ ∅"),
+        ("select distinct c.id from vendas.tipos c where c.id = p.id", "1 2 3 ∅"),
+        ("select c.id from vendas.tipos c where c.id = p.id limit 1", "1 2 3 ∅"),
+        ("select c.id from vendas.tipos c where c.id <= p.id order by c.id desc limit 1", "1 2 3 3"),
+        ("select c.id from vendas.tipos c where c.i2 = p.id or c.id = 1 order by c.id desc limit 1", "1 1 1 1"),
+        // None counts as 0, and adds up to NULL.
+        ("select count(*) from vendas.tipos c where c.id < p.id", "0 1 2 3"),
+        ("select sum(c.id) from vendas.tipos c where c.id < p.id", "∅ 1 3 6"),
+        ("select sum(c.id) filter (where c.id <> 2) from vendas.tipos c where c.id <= p.id", "1 1 4 4"),
+        ("select coalesce(sum(c.id), 0) + p.id from vendas.tipos c where c.id < p.id having count(*) <> 1", "1 ∅ 6 10"),
+        ("select max(p2.id) from crm.tipos p2 where p2.id < p.id", "∅ 1 2 3"),
+    ] {
+        let sql = format!("select p.id, ({value}) as v from crm.tipos p order by p.id");
+        let wanted: Vec<String> = expected.split(' ').enumerate().map(|(i, v)| format!("{}|{v}", i + 1)).collect();
+        for e in [&e, &apart] {
+            assert_eq!(rows(e, &sql).await, wanted, "{sql}");
+            let found = expected.split(' ').enumerate().filter(|(_, v)| *v != "∅").map(|(i, _)| (i + 1).to_string());
+            let kept = format!("select p.id from crm.tipos p where ({value}) is not null order by p.id");
+            assert_eq!(rows(e, &kept).await, found.collect::<Vec<_>>(), "{kept}");
+        }
+    }
+    // The name of the column is the one of the subquery, as in PostgreSQL.
+    let same = "select id, (select id from vendas.tipos c where c.id = p.id) from crm.tipos p order by id";
+    assert_eq!(rows(&e, same).await, ["1|1", "2|2", "3|3", "4|∅"]);
+    // `p.i1` is only used by the other subquery.
+    let both = "select id, (select count(*) from vendas.tipos c where c.id < p.id), exists (select 1 from vendas.tipos c where c.i2 = p.i1) \
+                from crm.tipos p where id < 3 order by id";
+    assert_eq!(rows(&e, both).await.len(), 2);
+    // Its type changes, to be compared with the other one.
+    let text = vec![ScalarValue::Utf8(Some("z".into()))];
+    for one in ["c.id <= p.id order by c.id desc limit 1", "c.id = p.id"] {
+        let sql =
+            format!("select id from crm.tipos p where id < 3 and (select c.vc from vendas.tipos c where {one}) < $1 order by id");
+        let got = run(&e, &sql, text.clone()).await.unwrap_or_else(|x| panic!("{sql}: {x}"));
+        assert_eq!(common::text(&got), ["1", "2"], "{sql}");
+    }
+    // Two rows are only an error for who needs them.
+    let two = |k: i32| {
+        format!("select id, (select c.v from (values ({k}, 1), ({k}, 2)) c(k, v) where c.k = p.id) as v from crm.tipos p where id = 1")
+    };
+    assert!(error(&e, &two(1)).await.contains("more than one row"));
+    assert_eq!(rows(&e, &two(9)).await, ["1|∅"]);
 }

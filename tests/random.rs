@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::judge::{changes, check, seed, Judge, Way};
-use common::random::{inserts, kept, large, small, Cell, Dice, Shape, Writer, COLUMNS, SHAPES};
+use common::random::{inserts, kept, large, small, Cell, Dice, Shape, Writer, COLUMNS, SHAPES, STATE};
 use mongodb::bson::{doc, Binary, Bson, Document};
 use trevo::application::engine::Engine;
 use trevo::infrastructure::{config::Config, sources::Connector};
@@ -71,6 +71,7 @@ async fn fill(test: &str, judge: &Judge, tables: &[(&str, Vec<Vec<Cell>>)], shap
     std::fs::File::create(place.join("lt.db")).unwrap();
     let engine = open(test, "").await;
     let mongo = mongodb::Client::with_uri_str("mongodb://trevo:trevo@127.0.0.1:56017/loja?authSource=admin").await.unwrap();
+    engine.execute_on("pg", STATE).await.unwrap();
     for shape in shapes {
         for (n, (table, data)) in tables.iter().enumerate() {
             // Not the same rows in every source.

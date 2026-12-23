@@ -256,6 +256,7 @@ async fn random(name: &str, short: &str) {
     let server = SERVERS.iter().find(|s| s.name == short).unwrap();
     let shapes: Vec<&Shape> = vec![server, &SHAPES[0]];
     let engine = open().await;
+    engine.execute_on("pg", common::random::STATE).await.unwrap();
     for shape in &shapes {
         for (n, table) in ["r_a", "r_b", "r_w"].into_iter().enumerate() {
             let rows = if table == "r_w" { vec![] } else { small(&mut Dice(seed() * 1000 + n as u64), 14) };

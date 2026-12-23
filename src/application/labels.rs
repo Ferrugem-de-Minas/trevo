@@ -113,6 +113,15 @@ fn casts_in_aggregates(query: &mut ast::Query) {
     });
 }
 
+fn of_subquery(expr: &Expr) -> Option<String> {
+    let Expr::Subquery(query) = expr else { return None };
+    let SetExpr::Select(select) = query.body.as_ref() else { return None };
+    match &select.projection[..] {
+        [item] => Item::new(0, item).map(|i| i.label),
+        _ => None,
+    }
+}
+
 struct Marker {
     /// How many queries there are around this one.
     depth: usize,
@@ -151,7 +160,8 @@ impl Item {
         let (label, qualifier) = match (alias, path.split_last()) {
             (Some(alias), _) => (alias, None),
             (None, Some((name, before))) => (name.clone(), Some(before.join("."))),
-            (None, None) => (expr.to_string(), None),
+            // `(select c.id from …)` is called `id`.
+            (None, None) => (of_subquery(expr).unwrap_or_else(|| expr.to_string()), None),
         };
         let simple = matches!(whole, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
         let expr = if simple { path.join(".") } else { whole.to_string() };

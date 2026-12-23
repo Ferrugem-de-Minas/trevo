@@ -33,6 +33,7 @@ use super::functions::Functions;
 use super::kept::KeptTable;
 use super::labels;
 use super::memory::Memory;
+use super::merged::Merged;
 use super::names::Names;
 use super::native::Native;
 use super::ports::{Connect, Definition, Settings, Source, SourceSettings};
@@ -327,6 +328,7 @@ impl Engine {
             (c.default_catalog.clone(), c.default_schema.clone())
         };
         Names { members: &self.members, catalog: &catalog, schema: &schema }.apply(statement)?;
+        Merged { members: &self.members, catalog: &catalog, schema: &schema, own: vec![] }.apply(statement)?;
         let known = |name: &str| {
             self.functions.has(name)
                 || state.scalar_functions().contains_key(name)

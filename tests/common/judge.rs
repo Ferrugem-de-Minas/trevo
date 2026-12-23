@@ -110,7 +110,7 @@ fn judged(row: &PgRow) -> Vec<Value> {
             "FLOAT4" | "FLOAT8" => Value::Float(text.parse().unwrap()),
             "BOOL" => Value::Other((text == "t").to_string()),
             "BYTEA" => Value::Other(text.trim_start_matches("\\x").to_string()),
-            "TIMESTAMP" | "TIMESTAMPTZ" => Value::Other(moment(&text)),
+            "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" => Value::Other(moment(&text)),
             _ => Value::Other(text),
         }
     };
@@ -127,7 +127,7 @@ fn found(batches: &[RecordBatch]) -> Vec<Vec<Value>> {
             DataType::Null => Value::Null,
             DataType::Float32 | DataType::Float64 => Value::Float(text.parse().unwrap()),
             t if t.is_numeric() => Value::Exact(text),
-            DataType::Timestamp(..) => Value::Other(moment(&text)),
+            DataType::Timestamp(..) | DataType::Time64(_) => Value::Other(moment(&text)),
             _ => Value::Other(text),
         }
     };
@@ -179,12 +179,17 @@ async fn ask(engine: &Engine, query: &Query, way: Way) -> Result<Vec<Vec<Value>>
         _ => (query.text(), vec![]),
     };
     let options = Options { params, run_at_source: Some(!matches!(way, Way::Here)), ..Options::default() };
-    let Outcome::Rows(mut stream) = engine.perform(&sql, options).await? else { return Err("no rows".into()) };
-    let mut batches = vec![];
-    while let Some(batch) = stream.next().await {
-        batches.push(batch.map_err(message)?);
-    }
-    Ok(found(&batches))
+    let rows = async {
+        let Outcome::Rows(mut stream) = engine.perform(&sql, options).await? else { return Err("no rows".into()) };
+        let mut batches = vec![];
+        while let Some(batch) = stream.next().await {
+            batches.push(batch.map_err(message)?);
+        }
+        Ok(found(&batches))
+    };
+    // The tables are small: what takes this long would never end with the ones of a company.
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, rows).await.unwrap_or_else(|_| Err(format!("still running after {limit:?}")))
 }
 
 pub fn fixed(sql: &str) -> Query {
@@ -286,22 +291,37 @@ fn compare(right: &Result<Vec<Vec<Value>>, String>, ours: Result<Vec<Vec<Value>>
 /// Every query, in every way, gives what the judge gives.
 pub async fn check(judge: &Judge, queries: Vec<Query>, ways: &[(&Engine, Way)], at_once: usize) {
     let total = queries.len();
-    let checks = queries.into_iter().map(|query| async move {
+    let one = async |query: &Query| {
         let right = judge.right(&query.for_judge()).await;
         if let Err(e) = &right {
             return (Some(e.clone()), vec![]);
         }
         let mut wrong = vec![];
         for (engine, way) in ways {
-            if let Some(difference) = compare(&right, ask(engine, &query, *way).await, &query) {
+            if let Some(difference) = compare(&right, ask(engine, query, *way).await, query) {
                 // One way is enough to see it.
                 wrong.push(format!("{way:?}: {}\n{difference}", query.text()));
                 break;
             }
         }
         (None, wrong)
+    };
+    // Planning takes most of the time, and doesn't wait for anything: it needs threads.
+    let runtime = tokio::runtime::Handle::current();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || {
+        let mut done: Vec<(Option<String>, Vec<String>)> = vec![];
+        while let Some(query) = queries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            done.push(runtime.block_on(one(query)));
+        }
+        done
+    };
+    let results: Vec<_> = tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..at_once).map(|_| scope.spawn(worker)).collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        })
     });
-    let results: Vec<(Option<String>, Vec<String>)> = futures::stream::iter(checks).buffer_unordered(at_once).collect().await;
     let failed: Vec<&String> = results.iter().filter_map(|r| r.0.as_ref()).collect();
     let wrong: Vec<&String> = results.iter().flat_map(|r| &r.1).collect();
     println!("{total} queries, {} that PostgreSQL refuses, {} wrong", failed.len(), wrong.len());

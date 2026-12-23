@@ -7,6 +7,7 @@
 //! Trevo doesn't check the result, so only what has the same meaning on both
 //! sides may move: see `Key` and `Trust::Exact`.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
@@ -116,13 +117,18 @@ impl Query {
     }
 
     fn into_plan(self, schema: &DFSchema) -> Result<LogicalPlan> {
-        let name = "trevo_pushed";
+        // For the planner, two tables with the same name and columns are the same one:
+        // `(select min(d) from t)` would also answer for `(select max(d) from t)`.
+        let mut hasher = DefaultHasher::new();
+        (&self.origin, &self.from).hash(&mut hasher);
+        let name = format!("trevo_pushed_{:x}", hasher.finish());
         let restored: Vec<Expr> = self
             .columns
             .iter()
             .zip(schema.iter())
             .map(|(c, (qualifier, field))| {
-                col(datafusion::common::Column::new(Some(name), &c.name)).alias_qualified(qualifier.cloned(), field.name())
+                col(datafusion::common::Column::new(Some(name.as_str()), &c.name))
+                    .alias_qualified(qualifier.cloned(), field.name())
             })
             .collect();
         let table = RemoteTable {
@@ -136,7 +142,7 @@ impl Query {
             rows: self.rows,
             depth: self.depth,
         };
-        LogicalPlanBuilder::scan(name, provider_as_source(Arc::new(table)), None)?.project(restored)?.build()
+        LogicalPlanBuilder::scan(name.as_str(), provider_as_source(Arc::new(table)), None)?.project(restored)?.build()
     }
 }
 

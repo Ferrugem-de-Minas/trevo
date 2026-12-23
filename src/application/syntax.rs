@@ -190,6 +190,12 @@ pub fn microseconds(statement: &mut Statement) {
                 *e = call;
             }
         }
+        if let Expr::Cast { kind, expr, data_type: ast::DataType::Time(None, _), .. } = e {
+            let function = if *kind == ast::CastKind::TryCast { "arrow_try_cast" } else { "arrow_cast" };
+            if let Ok(call) = expression(&format!("{function}({expr}, 'Time64(µs)')")) {
+                *e = call;
+            }
+        }
         if let Expr::Cast { data_type, .. } | Expr::TypedString(ast::TypedString { data_type, .. }) = e {
             if let ast::DataType::Timestamp(precision @ None, _) = data_type {
                 *precision = Some(6);

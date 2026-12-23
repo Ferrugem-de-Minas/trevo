@@ -3,8 +3,10 @@
 //!
 //! - A subquery in the ON of a join or inside an aggregation or a window becomes a column
 //!   of the table that it depends on.
-//! - What an IN takes from its subquery gets a name of its own, or the planner
+//! - What an IN, ANY or ALL takes from its subquery gets a name of its own, or the planner
 //!   loses it when the conditions of the subquery use the same column.
+//! - A subquery with one value for each row is aggregated: see `single` and `correlated`.
+//! - `x < any (select …)` compares with the largest value, and not with each one.
 //! - The average and the division of decimals are rounded, not cut.
 
 use std::cell::Cell;
@@ -13,15 +15,18 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{plan_err, Column, DFSchema, JoinType};
+use datafusion::common::{plan_err, Column, DFSchema, JoinType, ScalarValue};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::expr::{AggregateFunction, InSubquery, SetComparison, SetQuantifier};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::{conjunction, merge_schema, split_conjunction_owned};
 use datafusion::logical_expr::{
-    cast, Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, Join, LogicalPlan, LogicalPlanBuilder, Operator, Projection, Window,
+    cast, lit, when, Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, Join, LogicalPlan, LogicalPlanBuilder, Operator,
+    Projection, Window,
 };
 use datafusion::optimizer::AnalyzerRule;
+
+use super::{correlated, single};
 
 #[derive(Debug)]
 pub struct Rewrites;
@@ -40,12 +45,14 @@ impl AnalyzerRule for Rewrites {
             LogicalPlan::Window(window) => marks.window(window),
             node => Ok(Transformed::no(node)),
         })?;
-        let plan = plan.data.transform_up_with_subqueries(divisions)?.data;
+        let mut made = 0;
+        let plan = plan.data.transform_up_with_subqueries(|node| correlated::node(node, &mut made))?.data;
+        let plan = plan.transform_up_with_subqueries(divisions)?.data;
         Ok(plan.transform_up_with_subqueries(averages)?.data)
     }
 }
 
-fn is_subquery(e: &Expr) -> bool {
+pub fn is_subquery(e: &Expr) -> bool {
     matches!(e, Expr::Exists(_) | Expr::InSubquery(_) | Expr::ScalarSubquery(_) | Expr::SetComparison(_))
 }
 
@@ -58,21 +65,70 @@ fn name_in(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     node.map_expressions(|e| {
         let name = names.save(&e);
         let e = e.transform_up(|e| {
-            let Expr::InSubquery(mut found) = e else { return Ok(Transformed::no(e)) };
-            if found.subquery.outer_ref_columns.is_empty() {
-                return Ok(Transformed::no(Expr::InSubquery(found)));
+            if let Expr::ScalarSubquery(subquery) = &e {
+                return Ok(single::value(subquery)?.map_or_else(|| Transformed::no(e), Transformed::yes));
             }
-            let (mut list, input) = match found.subquery.subquery.as_ref() {
+            let mut e = e;
+            let (Expr::InSubquery(InSubquery { subquery, .. }) | Expr::SetComparison(SetComparison { subquery, .. })) = &mut e
+            else {
+                return Ok(Transformed::no(e));
+            };
+            if subquery.outer_ref_columns.is_empty() {
+                return match e {
+                    Expr::SetComparison(found) => with_extremes(found).map(Transformed::yes),
+                    e => Ok(Transformed::no(e)),
+                };
+            }
+            let (mut list, input) = match subquery.subquery.as_ref() {
                 LogicalPlan::Projection(p) => (p.expr.clone(), p.input.clone()),
-                other => (other.schema().columns().into_iter().map(Expr::Column).collect(), found.subquery.subquery.clone()),
+                other => (other.schema().columns().into_iter().map(Expr::Column).collect(), subquery.subquery.clone()),
             };
             list = list.into_iter().map(|e| e.unalias().alias("__trevo_in")).collect();
             let plan = LogicalPlan::Projection(Projection::try_new(list, input)?);
-            found.subquery = found.subquery.with_plan(Arc::new(plan));
-            Ok(Transformed::yes(Expr::InSubquery(found)))
+            *subquery = subquery.with_plan(Arc::new(plan));
+            Ok(Transformed::yes(e))
         })?;
         Ok(e.update_data(|e| name.restore(e)))
     })
+}
+
+/// `x < any (select y …)` is `x < (select max(y) …)`, except for the NULLs and for no
+/// rows at all. Each row would be compared with every other one.
+fn with_extremes(found: SetComparison) -> Result<Expr> {
+    use datafusion::functions_aggregate::expr_fn::{count, max, min};
+    let SetComparison { expr, subquery, op, quantifier } = found;
+    let any = quantifier == SetQuantifier::Any;
+    if (op == Operator::Eq && any) || (op == Operator::NotEq && !any) {
+        return Ok(Expr::InSubquery(InSubquery { expr, subquery, negated: !any }));
+    }
+    let (column, nullable) = {
+        let schema = subquery.subquery.schema();
+        (Expr::Column(schema.columns().swap_remove(0)), schema.field(0).is_nullable())
+    };
+    let one = |value: Expr| -> Result<Expr> {
+        let plan = LogicalPlanBuilder::from(subquery.subquery.as_ref().clone());
+        let plan = plan.aggregate(Vec::<Expr>::new(), vec![value.alias("__trevo_in")])?.build()?;
+        Ok(Expr::ScalarSubquery(subquery.with_plan(Arc::new(plan))))
+    };
+    let compared = |with: Expr| Expr::BinaryExpr(BinaryExpr::new(expr.clone(), op, Box::new(with)));
+    let (least, most) = (|| one(min(column.clone())), || one(max(column.clone())));
+    let (extreme, holds) = match op {
+        Operator::Lt | Operator::LtEq if any => (most()?, compared(most()?)),
+        Operator::Gt | Operator::GtEq if !any => (most()?, compared(most()?)),
+        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => (least()?, compared(least()?)),
+        Operator::NotEq => (least()?, compared(least()?).or(compared(most()?))),
+        Operator::Eq => (least()?, compared(least()?).and(compared(most()?))),
+        _ => return Ok(Expr::SetComparison(SetComparison { expr, subquery, op, quantifier })),
+    };
+    let nulls = match nullable {
+        true => one(count(lit(1i64)) - count(column.clone()))?,
+        false => lit(0i64),
+    };
+    let decided = if any { holds.clone() } else { holds.clone().is_false() };
+    when(extreme.is_null().and(nulls.clone().eq(lit(0i64))), lit(!any))
+        .when(decided, lit(any))
+        .when(nulls.gt(lit(0i64)), lit(ScalarValue::Boolean(None)))
+        .otherwise(holds)
 }
 
 /// The columns that a subquery takes from the query around it.

@@ -43,11 +43,12 @@ pub enum Kind {
     Zoned,
     Bool,
     Bytes,
+    Clock,
 }
 use Kind::*;
 
 /// The columns of every table. `gid` is a uuid where there is one, and Trevo reads it as text.
-pub const COLUMNS: [(&str, Kind); 12] = [
+pub const COLUMNS: [(&str, Kind); 16] = [
     ("id", Int),
     ("k", Int),
     ("big", Int),
@@ -60,11 +61,37 @@ pub const COLUMNS: [(&str, Kind); 12] = [
     ("tz", Zoned),
     ("ok", Bool),
     ("bin", Bytes),
+    ("tm", Clock),
+    // An enum, a JSON and a list where there are such types, that Trevo reads as texts.
+    ("en", Text),
+    ("js", Text),
+    ("ar", Text),
 ];
 
 pub fn columns() -> String {
     COLUMNS.map(|c| c.0).join(", ")
 }
+
+/// The types of the last four columns, there and in the copy.
+fn others(source: &str, copy: bool) -> [&'static str; 4] {
+    let state = "enum('aberto', 'pago', 'Zé')";
+    match source {
+        // It has no list that is NULL.
+        "ch" if copy => ["time", "text", "text", "text default '[]'"],
+        _ if copy => ["time", "text", "text", "text"],
+        "pg" => ["time(6)", "r_state", "jsonb", "int[]"],
+        "my" | "ma" => ["time(6)", state, "json", "json"],
+        "ch" => ["Nullable(String)", "Nullable(Enum8('aberto' = 1, 'pago' = 2, 'Zé' = 3))", "Nullable(String)", "Array(Int32)"],
+        "ms" => ["time(6)", "nvarchar(9)", "nvarchar(40)", "nvarchar(40)"],
+        "ora" => ["varchar2(20)", "varchar2(9 char)", "varchar2(40)", "varchar2(40)"],
+        "d2" => ["varchar(20)", "varchar(12)", "varchar(40)", "varchar(40)"],
+        _ => ["time", "text", "text", "text"],
+    }
+}
+
+/// Before the tables of PostgreSQL.
+pub const STATE: &str = "do $$ begin create type r_state as enum ('aberto', 'pago', 'Zé'); \
+    exception when duplicate_object or unique_violation then null; end $$";
 
 /// How a source keeps the columns.
 pub struct Shape {
@@ -320,6 +347,10 @@ pub const SERVERS: [Shape; 4] = [
 
 impl Shape {
     pub fn column(&self, alias: &str, name: &str) -> String {
+        // In MySQL it goes to 838 hours, so it is a text for Trevo.
+        if name == "tm" && matches!(self.name, "ch" | "lt" | "cs" | "mg" | "ora" | "d2" | "my" | "ma") {
+            return format!("cast({alias}.tm as time)");
+        }
         match self.cast.iter().find(|c| c.0 == name) {
             Some((_, made)) => made.replace('#', &format!("{alias}.{name}")),
             None => format!("{alias}.{name}"),
@@ -328,7 +359,11 @@ impl Shape {
 
     pub fn create(&self, table: &str, copy: bool) -> String {
         let types = if copy { &self.copy } else { &self.types };
-        let list: Vec<String> = COLUMNS.iter().zip(types).map(|((name, _), ty)| format!("{name} {ty}")).collect();
+        let list: Vec<String> = COLUMNS
+            .iter()
+            .zip(types.iter().chain(&others(self.name, copy)))
+            .map(|((name, _), ty)| format!("{name} {ty}"))
+            .collect();
         format!("create table {table} ({}){}", list.join(", "), if copy { "" } else { self.tail })
     }
 }
@@ -364,6 +399,10 @@ const FLOATS: [&str; 8] = ["0.1", "2.5", "3", "-1.5", "0", "1e15", "0.3000000000
 const BIGS: [&str; 8] = ["9223372036854775807", "-9223372036854775808", "9007199254740993", "4294967296", "1", "2", "3", "7"];
 const UUIDS: [&str; 3] =
     ["0b8a3f0e-1111-4222-8333-444455556666", "0b8a3f0e-1111-4222-8333-444455556667", "ffffffff-1111-4222-8333-444455556666"];
+const CLOCKS: [&str; 6] = ["00:00:00", "23:59:59.999999", "12:00:00", "12:00:00.5", "00:30:00", "13:14:15.123456"];
+const STATES: [&str; 3] = ["aberto", "pago", "Zé"];
+const JSONS: [&str; 5] = ["{\"a\": 1}", "[1, 2]", "null", "{}", "\"x\""];
+const LISTS: [&str; 4] = ["1, 2", "", "7", "-1, 0, 1"];
 const BYTES: [&str; 4] = ["00ff", "61", "", "5c27"];
 
 /// The rows of a small table, full of what the databases disagree about.
@@ -380,6 +419,10 @@ pub fn small(dice: &mut Dice, count: usize) -> Vec<Vec<Cell>> {
                 Some(match (name, kind) {
                     ("big", _) => dice.of(&BIGS).to_string(),
                     ("gid", _) => dice.of(&UUIDS).to_string(),
+                    ("en", _) => dice.of(&STATES).to_string(),
+                    ("js", _) => dice.of(&JSONS).to_string(),
+                    ("ar", _) => format!("[{}]", dice.of(&LISTS)),
+                    (_, Clock) => dice.of(&CLOCKS).to_string(),
                     (_, Int) => dice.below(8).to_string(),
                     (_, Decimal) => dice.of(&DECIMALS).to_string(),
                     (_, Float) => dice.of(&FLOATS).to_string(),
@@ -415,6 +458,10 @@ pub fn large(count: usize, step: usize) -> Vec<Vec<Cell>> {
                 some(37, format!("2024-01-{:02} {:02}:30:00+00", id % 28 + 1, other % 24)),
                 Some((id % 3 == 0).to_string()),
                 some(41, format!("{:08x}", id)),
+                some(43, format!("{:02}:{:02}:00", id % 24, other % 60)),
+                some(47, STATES[id % 3].into()),
+                some(53, format!("{{\"a\": {}}}", other % 50)),
+                some(59, format!("[{}, 1]", id % 40)),
             ]
         })
         .collect()
@@ -423,6 +470,15 @@ pub fn large(count: usize, step: usize) -> Vec<Vec<Cell>> {
 /// What a source can't keep, both there and in the copy.
 pub fn kept(source: &str, mut rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
     for (cell, (name, _)) in rows.iter_mut().flat_map(|r| r.iter_mut().zip(COLUMNS)) {
+        if name == "ar" {
+            // As each one writes a list.
+            match source {
+                "ch" => *cell = Some(cell.as_deref().unwrap_or("[]").replace(' ', "")),
+                "pg" => *cell = cell.as_deref().map(|t| t.replace(' ', "").replace('[', "{").replace(']', "}")),
+                _ => {}
+            }
+            continue;
+        }
         let Some(text) = cell.as_deref() else { continue };
         let binary = name == "bin" && !matches!(text, "" | "61" | "5c27");
         // Their texts are the only binary they have. An empty cell of a CSV file is NULL.
@@ -441,8 +497,11 @@ pub fn kept(source: &str, mut rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
 }
 
 /// A value in the SQL of a database.
-fn written(source: &str, kind: Kind, cell: &Cell) -> String {
+fn written(source: &str, name: &str, kind: Kind, cell: &Cell) -> String {
     let Some(text) = cell else { return "null".into() };
+    if source == "ch" && name == "ar" {
+        return text.clone();
+    }
     let slash = matches!(source, "my" | "ma" | "ch");
     let quoted = |t: &str| format!("'{}'", if slash { t.replace('\\', "\\\\") } else { t.into() }.replace('\'', "''"));
     match kind {
@@ -472,7 +531,7 @@ fn written(source: &str, kind: Kind, cell: &Cell) -> String {
 /// INSERT statements that a database takes in one go.
 pub fn inserts(source: &str, table: &str, rows: &[Vec<Cell>]) -> Vec<String> {
     let line = |row: &Vec<Cell>| {
-        let cells: Vec<String> = COLUMNS.iter().zip(row).map(|((_, kind), cell)| written(source, *kind, cell)).collect();
+        let cells: Vec<String> = COLUMNS.iter().zip(row).map(|((name, kind), cell)| written(source, name, *kind, cell)).collect();
         format!("({})", cells.join(","))
     };
     let chunk = |rows: &[Vec<Cell>]| {
@@ -611,6 +670,12 @@ impl<'a> Writer<'a> {
                 let v = d.chance(50);
                 (v.to_string(), ScalarValue::Boolean(Some(v)))
             }
+            Clock => {
+                let v = d.of(&CLOCKS);
+                let value = ScalarValue::Utf8(Some(v.into()));
+                let ty = datafusion::arrow::datatypes::DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond);
+                (format!("time '{v}'"), value.cast_to(&ty).unwrap())
+            }
             Bytes => {
                 let v = d.of(&["a", "", "zz"]);
                 (format!("cast('{v}' as bytea)"), ScalarValue::Binary(Some(v.into())))
@@ -659,6 +724,9 @@ impl<'a> Writer<'a> {
                     format!("(case when {when} then {c} else {b} end)")
                 }
             };
+        }
+        if self.dice.chance(8) {
+            return self.scalar(from, kind);
         }
         let id = self.id(from);
         let e = self.expression(from, kind, depth - 1);
@@ -730,7 +798,36 @@ impl<'a> Writer<'a> {
                 _ => format!("cast({} as timestamp)", self.column(from, Zoned)),
             },
             Bool => format!("({})", self.condition(from, 0)),
+            Clock => format!("cast({} as time)", self.column(from, Time)),
             Zoned | Bytes => self.column(from, kind),
+        }
+    }
+
+    /// A subquery that gives one value.
+    fn scalar(&mut self, from: &[Alias], kind: Kind) -> String {
+        let (table, s) = self.table("s");
+        let c = self.column(std::slice::from_ref(&s), kind);
+        // One value of each row outside, which has at most one here.
+        if self.dice.chance(25) {
+            let list = if self.dice.chance(20) { "distinct " } else { "" };
+            return format!("(select {list}{c} from {table} s where s.id = {})", self.id(from));
+        }
+        let small = !self.tables.contains(&"r_l");
+        if small && self.dice.chance(20) {
+            let (op, down) = (self.dice.of(&["<=", "<", ">=", "<>"]), self.dice.of(&["", " desc"]));
+            return format!("(select {c} from {table} s where s.id {op} {} order by s.id{down} limit 1)", self.id(from));
+        }
+        let only = match self.dice.below(if small { 4 } else { 3 }) {
+            0 => String::new(),
+            1 => format!(" where {}", self.condition(std::slice::from_ref(&s), 0)),
+            2 => format!(" where s.{} = {}", self.dice.of(&["k", "id"]), self.id(from)),
+            _ => format!(" where s.id {} {}", self.dice.of(&["<", "<=", ">", "<>"]), self.id(from)),
+        };
+        match kind {
+            Int if self.dice.chance(50) => format!("(select count(*) from {table} s{only})"),
+            // These have no maximum.
+            Bool | Bytes => format!("(select {c} from {table} s where s.id = {})", 1 + self.dice.below(15)),
+            _ => format!("(select {}({c}) from {table} s{only})", self.dice.of(&["min", "max"])),
         }
     }
 
@@ -743,7 +840,7 @@ impl<'a> Writer<'a> {
                 _ => format!("not ({a})"),
             };
         }
-        let kinds = [Int, Int, Decimal, Float, Text, Text, Date, Time, Zoned, Bool, Bytes];
+        let kinds = [Int, Int, Decimal, Float, Text, Text, Date, Time, Zoned, Bool, Bytes, Clock];
         let kind = kinds[self.dice.below(kinds.len())];
         let c = self.column(from, kind);
         let not = self.dice.of(&["", "not "]);
@@ -804,6 +901,10 @@ impl<'a> Writer<'a> {
             only = format!(" where {c} is not null");
         }
         let not = self.dice.of(&["", "not "]);
+        if self.dice.chance(25) {
+            let op = self.dice.of(&["=", "<>", "<", ">=", ">"]);
+            return format!("{outer} {op} {} (select {c} from {table} s{only})", self.dice.of(&["any", "all"]));
+        }
         match self.dice.chance(50) {
             true => format!("{outer} {not}in (select {c} from {table} s{only})"),
             false => format!("{not}exists (select 1 from {table} s where {c} = {outer})"),
@@ -840,7 +941,7 @@ impl<'a> Writer<'a> {
             if i == 0 {
                 sql = format!("{table} {name}");
             } else {
-                let kinds = [Int, Int, Int, Decimal, Float, Text, Date, Time, Zoned, Bytes];
+                let kinds = [Int, Int, Int, Decimal, Float, Text, Date, Time, Zoned, Bytes, Clock];
                 let kind = kinds[self.dice.below(kinds.len())];
                 let join = self.dice.of(&["inner", "inner", "left", "left", "right", "full"]);
                 let other = match kind {
@@ -893,7 +994,7 @@ impl<'a> Writer<'a> {
             2 => format!("count({})", self.any(from).0),
             3 => "count(*)".into(),
             4 | 5 => {
-                let kind = [Int, Decimal, Float, Text, Date, Time, Zoned][self.dice.below(7)];
+                let kind = [Int, Decimal, Float, Text, Date, Time, Zoned, Clock][self.dice.below(8)];
                 format!("{}({})", self.dice.of(&["min", "max"]), self.expression(from, kind, 1))
             }
             _ => format!("avg({})", if number == Int { self.id(from) } else { self.column(from, number) }),
@@ -940,7 +1041,7 @@ impl<'a> Writer<'a> {
     /// A function over other rows of the result. Where the order matters, the ids make it unique.
     fn window(&mut self, from: &[Alias]) -> String {
         let ids = from.iter().map(|a| format!("{}.id", a.name)).collect::<Vec<_>>().join(", ");
-        let kind = [Int, Decimal, Text, Date, Time, Zoned][self.dice.below(6)];
+        let kind = [Int, Decimal, Text, Date, Time, Zoned, Clock][self.dice.below(7)];
         let (value, by) = (self.column(from, kind), self.any(from).0);
         let partition = if self.dice.chance(60) { format!("partition by {by}") } else { String::new() };
         let first = [Int, Decimal, Text, Date][self.dice.below(4)];
@@ -953,7 +1054,31 @@ impl<'a> Writer<'a> {
             " rows between current row and unbounded following",
             " rows between unbounded preceding and unbounded following",
         ]);
-        match self.dice.below(9) {
+        match self.dice.below(12) {
+            // Whole groups of equal rows, or all that are close.
+            9 => {
+                let frame =
+                    self.dice.of(&["groups between 1 preceding and current row", "groups between current row and 2 following"]);
+                format!("sum({}) over ({partition} order by {ties} {frame})", self.id(from))
+            }
+            10 => {
+                let kind = [Int, Decimal][self.dice.below(2)];
+                let by = self.column(from, kind);
+                let frame = self.dice.of(&[
+                    "1 preceding and 1 following",
+                    "unbounded preceding and 2 following",
+                    "current row and 3 following",
+                ]);
+                format!("count(*) over ({partition} order by {by}{} range between {frame})", self.dice.of(&["", " desc"]))
+            }
+            11 => {
+                let by = self.column(from, Time);
+                let step = self.dice.of(&["1 day", "1 month", "2 hours"]);
+                format!(
+                    "min({}) over ({partition} order by {by} range between interval '{step}' preceding and current row)",
+                    self.id(from)
+                )
+            }
             0 => format!("row_number() over ({unique})"),
             1 => format!(
                 "{}() over ({partition} order by {ties})",
@@ -972,7 +1097,30 @@ impl<'a> Writer<'a> {
 
     /// What reports use, and is written less often.
     fn report(&mut self) -> Query {
-        match self.dice.below(6) {
+        match self.dice.below(8) {
+            6 => {
+                let ((a, _), (b, y)) = (self.table("x"), self.table("y"));
+                let join = self.dice.of(&["inner", "left", "right", "full"]);
+                let (keys, list) = self.dice.of(&[&("id", "id"), &("id, k", "id, k"), &("k", "k"), &("id", "id, x.k, y.k")]);
+                let value = self.column(std::slice::from_ref(&y), Text);
+                let only = if self.dice.chance(40) { " where id > 2" } else { "" };
+                self.finish(
+                    format!("select {list}, {value} as t, x.big from {a} x {join} join {b} y using ({keys}){only}"),
+                    false,
+                )
+            }
+            7 => {
+                let (sa, sb) = (self.dice.below(self.shapes.len()), self.dice.below(self.shapes.len()));
+                let side = |w: &mut Self, shape: usize, names: &[&str]| {
+                    let q = Alias { name: "q".into(), raw: Some(shape) };
+                    let list = names.iter().map(|n| format!("{} as {n}", w.named(&q, n))).collect::<Vec<_>>().join(", ");
+                    let name = w.shapes[shape].name;
+                    format!("(select {list} from {name}.{} q)", w.dice.of(w.tables))
+                };
+                let (a, b) = (side(self, sa, &["id", "txt", "k"]), side(self, sb, &["amt", "k", "id"]));
+                let join = self.dice.of(&["natural join", "natural left join", "natural right join", "natural full join"]);
+                self.finish(format!("select * from {a} a {join} {b} b"), false)
+            }
             0 | 1 => {
                 let (from, all) = self.from();
                 let only = if self.dice.chance(50) { format!(" where {}", self.condition(&all, 1)) } else { String::new() };
@@ -1125,7 +1273,11 @@ impl<'a> Writer<'a> {
                 false => write!(only, " {word} {not}exists (select 1 from {table} s where {c} = x.id and s.k > 20)"),
             };
         }
-        let (a, b) = (self.aggregate(&all), self.aggregate(&all));
+        let (mut a, b) = (self.aggregate(&all), self.aggregate(&all));
+        // It has no maximum.
+        while a.starts_with("bool_") {
+            a = self.aggregate(&all);
+        }
         if self.dice.chance(25) {
             let (c, t) = (self.id(&all), self.column(&all, Text));
             let sql =
@@ -1161,8 +1313,12 @@ impl<'a> Writer<'a> {
         let table = format!("{}.{target}", self.shapes[shape].name);
         // Without a primary key, the same id could come twice.
         let keyless = self.shapes[shape].name == "ch";
-        let picked: Vec<(&str, Kind)> =
-            COLUMNS[1..].iter().filter(|c| c.0 != "gid").copied().filter(|_| self.dice.chance(45)).collect();
+        let picked: Vec<(&str, Kind)> = COLUMNS[1..]
+            .iter()
+            .filter(|c| !matches!(c.0, "gid" | "en" | "js" | "ar"))
+            .copied()
+            .filter(|_| self.dice.chance(45))
+            .collect();
         let picked = if picked.is_empty() { vec![("txt", Text), ("amt", Decimal)] } else { picked };
         let names = picked.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
         match self.dice.below(10) {
