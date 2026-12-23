@@ -45,6 +45,7 @@ pub fn mapping(dialect: Dialect, native: &str, code: i32, size: i32, scale: i32)
             "bigtime" => return Mapping::opaque(ColType::Time, &format!("substring({whole}, 12, 15)")),
             // Written in thirds of milliseconds, as in SQL Server.
             "datetime" => return opaque(ColType::Timestamp),
+            "unsigned bigint" => return opaque(ColType::Decimal(20, 0)),
             _ => {}
         }
     }

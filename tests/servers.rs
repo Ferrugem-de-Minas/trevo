@@ -290,14 +290,14 @@ async fn sybase() {
     let apart = Config::from_toml(&format!("run_at_source = false\n{toml}")).unwrap();
     let apart = Engine::open(&apart, connector).await.unwrap();
     let t = "sybase.tipos";
-    for table in e.members.all()[0].tables.as_ref().unwrap() {
+    for table in e.members.all()[0].tables.as_ref().unwrap().iter().filter(|t| !t.is_view) {
         assert!(table.columns.iter().any(|c| c.pk.is_some()), "no key: {table:?}");
     }
     assert_eq!(
-        rows(&e, &format!("select id, i2, i8, f8, n, d, ts, bt, dt, vc, txt from {t} where id < 3 order by id")).await,
+        rows(&e, &format!("select id, i2, i8, f8, n, d, ts, bt, dt, u8, vc, txt from {t} where id < 3 order by id")).await,
         [
-            "1|7|9007199254740993|0.1|12.34|2026-02-28|2026-02-28T13:14:15.123456|13:14:15.123456|2026-02-28T13:14:15|Acao d'agua \\ 100%|texto",
-            "2|-7|-1|-1.5|-0.05|1900-01-01|1969-12-31T23:59:59.999999|23:59:59.999999|1969-12-31T23:59:59|ABC|x",
+            "1|7|9007199254740993|0.1|12.34|2026-02-28|2026-02-28T13:14:15.123456|13:14:15.123456|2026-02-28T13:14:15|18446744073709551615|Acao d'agua \\ 100%|texto",
+            "2|-7|-1|-1.5|-0.05|1900-01-01|1969-12-31T23:59:59.999999|23:59:59.999999|1969-12-31T23:59:59|0|ABC|x",
         ]
     );
     let filters = common::filters_agree(&e, &apart, &[t]).await;
@@ -358,7 +358,7 @@ async fn splunk() {
         |rest: &str| format!("select n, status, uri from logs.main where corrida = '{run}' and {rest} order by cast(n as int)");
     assert_eq!(rows(&e, &of("uri = '/a b/7'")).await, ["7|404|/a b/7"]);
     // Splunk ignores case, and Trevo doesn't.
-    assert_eq!(rows(&e, &of("status = 'ok' limit 1")).await.len(), 0);
+    assert_eq!(rows(&e, &of("status = 'ok'")).await.len(), 0);
     let some = of("_time >= timestamp '2026-02-28 13:02:00' and _time < timestamp '2026-02-28 13:02:03'");
     assert_eq!(rows(&e, &some).await, ["120|200|/a b/120", "121|404|/a b/121", "122|OK|/a b/122"]);
     let grouped = format!("select status, count(*) from logs.main where corrida = '{run}' group by status order by 1");
