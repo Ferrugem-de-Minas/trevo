@@ -274,3 +274,38 @@ async fn dates_that_clickhouse_would_change() {
         assert_eq!(rows(&e, &format!("select count(*) from {t} where {condition}")).await, ["2"], "{condition}");
     }
 }
+
+/// Oracle keeps a boolean in a `number(1)`, which is `numeric(1)` in PostgreSQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boolean_in_a_number() {
+    let Some(e) = writable().await else { return };
+    native(&e, "vendas", &["drop table if exists marcas", "create table marcas (id int primary key, ok numeric(1), t text)"])
+        .await;
+    let flag = vec![datafusion::common::ScalarValue::Boolean(Some(true))];
+    assert_eq!(
+        change(&e, "insert into vendas.marcas (id, ok, t) values (1, true, 'a'), (2, null, 'b'), (3, false, null)").await,
+        Ok(3)
+    );
+    assert!(matches!(
+        e.run("insert into vendas.marcas (id, ok) values (4, $1)", flag.clone(), None).await,
+        Ok(Outcome::Changed(1))
+    ));
+    let select =
+        "insert into vendas.marcas (t, ok, id) select 'c', id > 1, id + 10 from vendas.marcas where id < 4 order by id limit 2";
+    assert_eq!(change(&e, select).await, Ok(2));
+    assert_eq!(change(&e, "insert into vendas.marcas select 5, 1 = 1, 'd'").await, Ok(1));
+    let shown = "select id, ok, t from vendas.marcas order by id";
+    assert_eq!(rows(&e, shown).await, ["1|1|a", "2|∅|b", "3|0|∅", "4|1|∅", "5|1|d", "11|0|c", "12|1|c"]);
+
+    assert_eq!(change(&e, "update vendas.marcas set ok = false, t = 'e' where id = 4").await, Ok(1));
+    assert_eq!(
+        change(&e, "update vendas.marcas m set ok = m.id > c.id from crm.clientes c where c.id = 3 and m.id in (3, 5)").await,
+        Ok(2)
+    );
+    assert!(matches!(e.run("update vendas.marcas set ok = $1 where id = 11", flag, None).await, Ok(Outcome::Changed(1))));
+    // A number still goes as it is, and a text that isn't one is still an error.
+    assert_eq!(change(&e, "update vendas.marcas set ok = 7 where id = 12").await, Ok(1));
+    assert!(change(&e, "update vendas.marcas set ok = 'x' where id = 12").await.is_err());
+    assert_eq!(rows(&e, shown).await, ["1|1|a", "2|∅|b", "3|0|∅", "4|0|e", "5|1|d", "11|1|c", "12|7|c"]);
+    native(&e, "vendas", &["drop table marcas"]).await;
+}

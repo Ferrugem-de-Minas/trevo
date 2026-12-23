@@ -16,6 +16,7 @@
 **Fixed: what was refused**
 - **`?` inside `sum`, `coalesce` and other functions**, a NULL in a parameter, and `setTimestamp` with a `Calendar`.
 - **Writing to `DateTime` and `Date` columns of ClickHouse**, and binary values to Db2.
+- **A boolean written into a number with one digit**, such as the `number(1)` of Oracle, where it is now 1 or 0.
 - **A column next to its own cast**, as in `select a.day, cast(a.day as date)`, or `max(day)` with `max(cast(day as timestamp))`.
 - **Two `string_agg` with different orders** in the same SELECT, and the function `variance`.
 - **`case when a.total >= b.id then a.total else 0 end`** in a subquery with DISTINCT or GROUP BY.

@@ -27,6 +27,7 @@ use super::coalesce;
 use super::estimates::{self, Step};
 use super::external::{self, External};
 use super::federation::RunAtSource;
+use super::flags;
 use super::floats::Floats;
 use super::functions::Functions;
 use super::kept::KeptTable;
@@ -354,6 +355,9 @@ impl Engine {
         writes::prepare(&mut statement);
         if !params.is_empty() {
             syntax::typed(&mut statement, &params);
+        }
+        if !only_queries {
+            flags::as_numbers(&contexts.usual.state(), &mut statement).await;
         }
         let mut plan = contexts.usual.state().statement_to_plan(statement).await?;
         options.verify_plan(&plan)?;

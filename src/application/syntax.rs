@@ -206,6 +206,13 @@ pub fn expression(sql: &str) -> Result<Expr, String> {
     Ok(expr)
 }
 
+pub fn query(sql: &str) -> Result<ast::Query, String> {
+    match Parser::parse_sql(&Syntax, sql).map_err(|e| e.to_string())?.pop() {
+        Some(ast::Statement::Query(query)) => Ok(*query),
+        _ => Err("it is not a query".into()),
+    }
+}
+
 /// The only table of the FROM of a query.
 pub fn table(query: &str) -> Result<ast::TableFactor, String> {
     let wrong = || "can't write the query".to_string();
