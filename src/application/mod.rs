@@ -2,19 +2,23 @@
 
 mod cache;
 pub mod catalog;
+mod coalesce;
 pub mod engine;
 pub mod estimates;
 mod expressions;
 pub mod external;
 mod federation;
 mod filters;
+mod floats;
 mod functions;
 pub mod kept;
+mod labels;
 mod memory;
 mod names;
 pub mod native;
 pub mod ports;
 mod readings;
+mod rewrites;
 pub mod scan;
 mod syntax;
 mod writes;

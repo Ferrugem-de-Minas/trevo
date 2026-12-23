@@ -246,6 +246,7 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 - Trevo uses up to 1 GB of memory. A join that needs more goes to the disk, which is slower; change the limit with
   `memory_limit_mb = 4096` at the top of `trevo.toml`.
 - Types without an equivalent (JSON, arrays, enums, intervals…) arrive as text.
+- An average or a division of `numeric` has 4 more decimal places than the values, rounded. `cast(2.7 as int)` gives 2; for 3, use `round`.
 - `numeric` without a declared precision is rounded to 20 decimal places. ClickHouse's `DateTime64` keeps microseconds.
 - MySQL's date `0000-00-00` arrives as NULL.
 - SQLite dates are the text stored in the file, and its decimals are floating point. A value that doesn't match the type of

@@ -163,13 +163,20 @@ impl Translator<'_> {
         }
         let values: Vec<_> = values.into_iter().collect();
         let not = if list.negated() { "NOT " } else { "" };
+        // ClickHouse would turn each value into the type of the column, and fail when one doesn't fit.
+        let sql = match operand.ty {
+            ColType::Decimal(_, scale) if self.dialect == Dialect::Clickhouse => {
+                format!("toDecimal256({}, {scale})", operand.sql)
+            }
+            _ => operand.sql.clone(),
+        };
         let chunks = values.chunks(self.dialect.max_list().min(values.len().max(1)));
         // In a plain list, ClickHouse refuses a decimal for a UInt64 and a DateTime64 for a DateTime.
         let subquery = self.dialect == Dialect::Clickhouse && matches!(operand.ty, ColType::Decimal(..) | ColType::TimestampTz);
         let parts: Vec<_> = chunks
             .map(|c| match subquery {
-                true => format!("{} {not}IN (SELECT arrayJoin([{}]))", operand.sql, c.join(", ")),
-                false => format!("{} {not}IN ({})", operand.sql, c.join(", ")),
+                true => format!("{} {not}IN (SELECT arrayJoin([{}]))", sql, c.join(", ")),
+                false => format!("{} {not}IN ({})", sql, c.join(", ")),
             })
             .collect();
         let parts: Vec<_> = parts.into_iter().map(|p| operand.guarded(p)).collect();
@@ -253,9 +260,17 @@ impl Translator<'_> {
         match (call.name(), call.args()) {
             ("abs", [arg]) => {
                 let inner = self.operand(arg)?;
-                let number = matches!(inner.ty, ColType::Int32 | ColType::Int64 | ColType::Decimal(..));
-                (number && !matches!(self.dialect, Unknown(_) | Access))
-                    .then(|| Operand { sql: format!("abs({})", inner.sql), ..inner })
+                let x = &inner.sql;
+                // The smallest integer has no positive, and the database would fail in a row
+                // that the query may not even use.
+                let sql = match (inner.ty, self.dialect) {
+                    (_, Unknown(_) | Access) => return None,
+                    (ColType::Decimal(..), _) | (ColType::Int32 | ColType::Int64, Clickhouse | Oracle) => format!("abs({x})"),
+                    (ColType::Int32 | ColType::Int64, Postgres) => format!("abs(CAST({x} AS numeric))"),
+                    (ColType::Int32 | ColType::Int64, Mysql) => format!("abs(CAST({x} AS decimal(20, 0)))"),
+                    _ => return None,
+                };
+                Some(Operand { sql, ..inner })
             }
             ("character_length" | "length" | "char_length", [arg]) => {
                 let plain =

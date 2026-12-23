@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{configured, error, rows};
+use common::{configured, error, rows, run};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn functions_written_as_elsewhere() {
@@ -85,4 +85,169 @@ size = { sql = \"length($1) * 10\", at = { mysql = \"char_length($1) + 1000\" } 
     assert!(lost.contains("code() runs only in"), "{lost}");
     let unknown = error(&e, "select no_such_function(id) from vendas.pedidos").await;
     assert!(unknown.contains("no_such_function"), "{unknown}");
+}
+
+/// What a random comparison with PostgreSQL found that Trevo refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_column_twice() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let twice = "select p.id, p.id from vendas.pedidos p join crm.clientes c on c.id = p.id where p.id < 3 order by p.id";
+    for (sql, expected) in [
+        ("select count(*), count(*) from vendas.pedidos where id < 4", vec!["3|3"]),
+        (twice, vec!["1|1", "2|2"]),
+        ("select id, id from vendas.pedidos where id < 3 union all select 7, 8 order by 1", vec!["1|1", "2|2", "7|8"]),
+        ("select 1 as x, 2 as x", vec!["1|2"]),
+        (
+            "select t.* from (select a.id, b.id from vendas.pedidos a join crm.clientes b on a.id = b.id where a.id = 2) t",
+            vec!["2|2"],
+        ),
+        (
+            "select count(*) from (select a.id, b.id from vendas.pedidos a join crm.clientes b on a.id = b.id where a.id < 5) t",
+            vec!["3"],
+        ),
+    ] {
+        assert_eq!(rows(&e, sql).await, expected, "{sql}");
+    }
+    // Nobody sees how they were told apart.
+    for (sql, names) in [
+        ("select count(*), count(*) from vendas.pedidos where id < 4", ["count(*)", "count(*)"]),
+        (twice, ["id", "id"]),
+        ("select max(id) as x, 1 as X from vendas.pedidos where id < 4", ["x", "x"]),
+    ] {
+        let batches = run(&e, sql, vec![]).await.unwrap();
+        let schema = batches[0].schema();
+        assert_eq!(schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), names, "{sql}");
+    }
+    // Choosing one in silence would be worse than an error.
+    let which = "select t.id from (select a.id, b.id from vendas.pedidos a join crm.clientes b on a.cliente_id = b.id) t";
+    let answer = error(&e, which).await;
+    assert!(answer.contains("id") && !answer.contains("trevo"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subqueries_in_joins_and_aggregations() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let has = "exists (select 1 from metas.metas m where m.cliente_id =";
+    let from = "from vendas.pedidos p";
+    let few = "where p.id < 40";
+    // Each one, and the same question asked in another way.
+    for (sql, same) in [
+        (
+            format!("select p.id, c.id {from} join crm.clientes c on c.id = p.id and {has} c.id) {few}"),
+            format!("select p.id, c.id {from} join crm.clientes c on c.id = p.id {few} and {has} c.id)"),
+        ),
+        (
+            format!("select p.id, c.id {from} left join crm.clientes c on c.id = p.id and {has} p.id) {few}"),
+            format!("select p.id, case when c.id in (select cliente_id from metas.metas) then c.id end {from} left join crm.clientes c on c.id = p.id {few}"),
+        ),
+        (
+            format!("select p.id, c.id {from} left join crm.clientes c on c.id = p.id and not {has} c.id) {few}"),
+            format!("select p.id, case when c.id not in (select cliente_id from metas.metas where cliente_id is not null) then c.id end {from} left join crm.clientes c on c.id = p.id {few}"),
+        ),
+        (
+            format!("select count(case when {has} p.id) then 1 end) {from} {few}"),
+            format!("select count(*) {from} {few} and {has} p.id)"),
+        ),
+        // The column of the subquery is also in its condition.
+        (
+            format!("select p.id {from} {few} and (p.id = 1 or p.cliente_id in (select m.cliente_id from metas.metas m where m.cliente_id < p.id + 5))"),
+            format!("select p.id {from} {few} and (p.id = 1 or {has} p.cliente_id and m.cliente_id < p.id + 5))"),
+        ),
+    ] {
+        let sorted = |mut r: Vec<String>| {
+            r.sort();
+            r
+        };
+        let got = sorted(rows(&e, &sql).await);
+        assert!(!got.is_empty());
+        assert_eq!(got, sorted(rows(&e, &same).await), "{sql}");
+    }
+    let both = format!("select p.id {from} left join crm.clientes c on c.id = p.id and p.id in (select m.cliente_id from metas.metas m where m.cliente_id = c.id)");
+    assert!(error(&e, &both).await.contains("both sides"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dates_as_texts_in_coalesce() {
+    let Some(e) = configured(str::to_string).await else { return };
+    for (sql, expected) in [
+        ("select coalesce(cast(null as date), '2024-01-02'), coalesce(date '2024-02-29', '2024-01-02')", "2024-01-02|2024-02-29"),
+        ("select coalesce(cast(null as timestamp), null, '2024-01-02 03:04:05')", "2024-01-02T03:04:05"),
+        ("select ifnull(cast(null as date), '2024-01-02')", "2024-01-02"),
+        ("select coalesce(null, 'a'), coalesce(null, 2)", "a|2"),
+    ] {
+        assert_eq!(rows(&e, sql).await, [expected], "{sql}");
+    }
+    assert!(error(&e, "select coalesce(max(d), 'soon') from vendas.tipos where id < 0").await.contains("soon"));
+}
+
+/// The last digit is rounded, not cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn decimals_are_rounded() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let n = "cast(2.675 as decimal(12, 3))";
+    let list = format!("(select {n} as n union all select 0 union all select 0) t");
+    for (sql, expected) in [
+        (format!("select avg(n), avg(-n), sum(n) from {list}"), "0.8916667|-0.8916667|2.675"),
+        (format!("select {n} / 3, -{n} / 3, {n} / 2"), "0.8916667|-0.8916667|1.3375000"),
+        (
+            "select avg(n), sum(n / 3) from (select cast(2.675 as decimal(38, 3)) as n union all select 1) t".into(),
+            "1.8375000|1.2250000",
+        ),
+        ("select cast(2 as decimal(38, 10)) / cast(3 as decimal(38, 10))".into(), "0.66666666666667"),
+        (format!("select n / 3 as x, avg(n) from {list} group by n / 3 order by 1 desc limit 1"), "0.8916667|2.6750000"),
+    ] {
+        assert_eq!(rows(&e, &sql).await, [expected], "{sql}");
+    }
+}
+
+/// SQLite keeps an amount as floating point, and the others as a decimal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_float_equals_the_same_decimal() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let float = "(select 1 as id, cast('999999999.999' as double) as n) f";
+    let decimal = "(select 2 as id, cast('999999999.999' as decimal(12, 3)) as n) d";
+    for (sql, expected) in [
+        (format!("select f.id, d.id from {float} join {decimal} on f.n = d.n"), vec!["1|2"]),
+        (
+            format!("select f.id, d.id from {float}, {decimal} where f.n >= d.n and f.n between d.n and d.n and f.n in (d.n)"),
+            vec!["1|2"],
+        ),
+        (format!("select id from {float} where n in (select n from {decimal})"), vec!["1"]),
+        (format!("select id from {float} where exists (select 1 from {decimal} where d.n = f.n)"), vec!["1"]),
+        (format!("select n from {float} union select n from {decimal}"), vec!["999999999.999"]),
+        (format!("select n from {float} intersect select n from {decimal}"), vec!["999999999.999"]),
+        (format!("select n from {decimal} except select n from {float}"), vec![]),
+        (
+            format!("select coalesce(f.n, d.n), case when f.id = 1 then f.n else d.n end from {float}, {decimal}"),
+            vec!["999999999.999|999999999.999"],
+        ),
+        // What somebody writes is still exact, however large.
+        (
+            format!("select id, coalesce(n, 0.5) from {decimal} where n = 999999999.999 and n < 99999999999999999999"),
+            vec!["2|999999999.999"],
+        ),
+    ] {
+        let got = rows(&e, &sql).await;
+        let got: Vec<&str> = got.iter().map(|r| r.trim_end_matches('0')).collect();
+        assert_eq!(got, expected, "{sql}");
+    }
+}
+
+/// The keys of a join may not fit in the column of the other side.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_too_large_for_clickhouse() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let keys = "(select cast('9223372036854775807' as decimal(20, 0)) as n union all select 1 union all select 2) k";
+    let count = rows(&e, "select count(*) from eventos.tipos where id in (1, 2)").await;
+    assert_ne!(count, ["0"]);
+    assert_eq!(rows(&e, &format!("select count(*) from {keys} join eventos.tipos t on t.id = k.n")).await, count);
+}
+
+/// The database can't fail in a row that the query doesn't use.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_smallest_integer_has_no_positive() {
+    let Some(e) = configured(str::to_string).await else { return };
+    let table = "remote('vendas', 'select -9223372036854775808 as n union all select -3')";
+    let sql = format!("select t.n from {table} t join (select -3 as k) k on t.n = k.k where abs(k.k) < 7");
+    assert_eq!(rows(&e, &sql).await, ["-3"]);
 }

@@ -13,6 +13,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility};
+use datafusion::optimizer::Analyzer;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{execute_stream, ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
@@ -21,15 +22,19 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::cache::{self, Cache, Kept};
 use super::catalog::{Catalogs, Member, Members, RemoteFunction, HOME};
+use super::coalesce;
 use super::estimates::{self, Step};
 use super::external::{self, External};
 use super::federation::RunAtSource;
+use super::floats::Floats;
 use super::functions::Functions;
 use super::kept::KeptTable;
+use super::labels;
 use super::memory::Memory;
 use super::names::Names;
 use super::native::Native;
 use super::ports::{Connect, Definition, Settings, Source, SourceSettings};
+use super::rewrites::Rewrites;
 use super::syntax;
 use super::writes;
 
@@ -149,7 +154,11 @@ impl Engine {
             .with_default_features();
         let mut state = state;
         state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(syntax::Plus));
-        let ctx = SessionContext::new_with_state(state.build());
+        let mut rules = Analyzer::new().rules;
+        rules.insert(0, Arc::new(Floats));
+        rules.push(Arc::new(Rewrites));
+        let ctx = SessionContext::new_with_state(state.with_analyzer_rules(rules).build());
+        ctx.register_udf(coalesce::function());
         ctx.register_udtf("remote", Arc::new(RemoteFunction(members.clone())));
         external.into_iter().for_each(|f| ctx.register_udf(f.into()));
         // Hash joins need one side in memory. Sort-merge joins are slower, but go to the disk.
@@ -288,7 +297,10 @@ impl Engine {
         }
         let mut statement = syntax::statement(sql)?;
         self.rewrite(&mut statement)?;
-        self.run_statement(sql, statement, options).await.map_err(message)
+        match self.run_statement(sql, statement, options).await.map_err(message)? {
+            Outcome::Rows(rows) => Ok(Outcome::Rows(labels::restore(rows))),
+            changed => Ok(changed),
+        }
     }
 
     /// Turns what only Trevo understands into SQL that can be planned.
@@ -312,7 +324,9 @@ impl Engine {
         self.functions.apply(statement)?;
         // The definitions of the user may use them too.
         native.apply(statement)?;
-        native.check(statement)
+        native.check(statement)?;
+        labels::mark(statement);
+        Ok(())
     }
 
     async fn run_statement(&self, sql: &str, mut statement: Statement, how: Options) -> Result<Outcome, DataFusionError> {
@@ -544,7 +558,7 @@ fn execute_on(sql: &str) -> Option<(&str, &str)> {
 
 /// The error without the layers that only make sense inside DataFusion.
 pub fn message(e: DataFusionError) -> String {
-    let text = e.find_root().strip_backtrace();
+    let text = labels::clean(&e.find_root().strip_backtrace());
     for prefix in ["Error during planning: ", "Execution error: ", "External error: "] {
         if let Some(rest) = text.strip_prefix(prefix) {
             return rest.to_string();

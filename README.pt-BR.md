@@ -246,6 +246,7 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
 - O Trevo usa até 1 GB de memória. Um join que precisa de mais vai para o disco, o que é mais lento; mude o limite com
   `memory_limit_mb = 4096` no começo do `trevo.toml`.
 - Tipos sem equivalente (JSON, arrays, enums, intervalos…) chegam como texto.
+- A média e a divisão de `numeric` têm 4 casas decimais a mais que os valores, com arredondamento. `cast(2.7 as int)` dá 2; para dar 3, use `round`.
 - `numeric` sem precisão declarada é arredondado para 20 casas decimais. O `DateTime64` do ClickHouse mantém microssegundos.
 - A data `0000-00-00` do MySQL chega como NULL.
 - As datas do SQLite são o texto gravado no arquivo, e os decimais são ponto flutuante. Um valor que não combina com o tipo
