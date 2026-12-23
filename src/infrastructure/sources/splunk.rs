@@ -41,6 +41,7 @@ impl Splunk {
             ("search", spl.to_string()),
             ("output_mode", "json".into()),
             ("preview", "false".into()),
+            ("adhoc_search_level", "verbose".into()),
             ("earliest_time", option("earliest", "0")),
             ("latest_time", option("latest", "now")),
         ];
@@ -80,9 +81,11 @@ impl Splunk {
     async fn columns(&self, spl: &str) -> Result<Vec<Column>, String> {
         let mut sample = json::Sample::default();
         sample.see("_time", Some(ColType::TimestampTz));
-        self.search(&format!("{spl} | head {SAMPLE}"), |event| {
+        // Without asking for them, only the fields that every event has would come.
+        self.search(&format!("{spl} | head {SAMPLE} | fields *"), |event| {
             for name in event.as_object().into_iter().flat_map(|e| e.keys()) {
-                if name != "_time" {
+                // The others that start with _ are how Splunk keeps the event.
+                if !name.starts_with('_') || name == "_raw" {
                     sample.see(name, Some(ColType::Text));
                 }
             }

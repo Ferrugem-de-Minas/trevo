@@ -37,6 +37,17 @@ pub fn mapping(dialect: Dialect, native: &str, code: i32, size: i32, scale: i32)
             _ => opaque(ColType::Text),
         };
     }
+    if matches!(dialect, Dialect::Unknown(_)) {
+        // Sybase. Its drivers cut the microseconds of these, except in a text.
+        let whole = format!("convert(varchar(30), convert(bigdatetime, {X}), 140)");
+        match native.as_str() {
+            "bigdatetime" => return Mapping::opaque(ColType::Timestamp, &whole),
+            "bigtime" => return Mapping::opaque(ColType::Time, &format!("substring({whole}, 12, 15)")),
+            // Written in thirds of milliseconds, as in SQL Server.
+            "datetime" => return opaque(ColType::Timestamp),
+            _ => {}
+        }
+    }
     match code {
         // BIT(n) is a string of bits for some.
         -7 if size > 1 && dialect != Dialect::SqlServer => opaque(ColType::Text),

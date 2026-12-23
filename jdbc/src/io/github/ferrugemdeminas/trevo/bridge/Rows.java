@@ -207,6 +207,8 @@ final class Rows {
         try {
             return result.getObject(i, LocalTime.class);
         } catch (SQLException | RuntimeException | LinkageError e) {
+            Object raw = result.getObject(i);
+            if (raw instanceof String) return LocalTime.parse(((String) raw).strip());
             Time v = result.getTime(i);
             return v == null ? null : v.toLocalTime();
         }
@@ -216,6 +218,9 @@ final class Rows {
         try {
             return result.getObject(i, LocalDateTime.class);
         } catch (SQLException | RuntimeException | LinkageError e) {
+            // As jTDS gives the types that are newer than it, with all their digits.
+            Object raw = result.getObject(i);
+            if (raw instanceof String) return LocalDateTime.parse(((String) raw).strip().replace(' ', 'T'));
             Timestamp v = result.getTimestamp(i);
             return v == null ? null : v.toLocalDateTime();
         }
