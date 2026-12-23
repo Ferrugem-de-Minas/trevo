@@ -1019,8 +1019,8 @@ impl<'a> Writer<'a> {
                 match self.dice.chance(60) {
                     true => self.finish(
                         format!(
-                            "with recursive r as (select x.id as id, 0 as depth, {a} as t from {first} x where x.id <= {start} \
-                             {sort} select y.id as id, r.depth + 1 as depth, {b} as t from {next} y inner join r on y.k = r.id \
+                            "with recursive r as (select cast(x.id as int) as id, 0 as depth, {a} as t from {first} x where x.id <= {start} \
+                             {sort} select cast(y.id as int) as id, r.depth + 1 as depth, {b} as t from {next} y inner join r on y.k = r.id \
                              where r.depth < 3) select id, depth, t from r"
                         ),
                         false,

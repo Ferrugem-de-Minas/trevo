@@ -1,7 +1,7 @@
 //! What DataFusion doesn't plan, or answers with less precision than it could,
 //! written in a way that it does.
 //!
-//! - A subquery in the ON of a join or inside an aggregation becomes a column
+//! - A subquery in the ON of a join or inside an aggregation or a window becomes a column
 //!   of the table that it depends on.
 //! - What an IN takes from its subquery gets a name of its own, or the planner
 //!   loses it when the conditions of the subquery use the same column.
@@ -19,7 +19,7 @@ use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::{conjunction, merge_schema, split_conjunction_owned};
 use datafusion::logical_expr::{
-    cast, Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, Join, LogicalPlan, LogicalPlanBuilder, Operator, Projection,
+    cast, Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, Join, LogicalPlan, LogicalPlanBuilder, Operator, Projection, Window,
 };
 use datafusion::optimizer::AnalyzerRule;
 
@@ -37,6 +37,7 @@ impl AnalyzerRule for Rewrites {
         let plan = plan.transform_up_with_subqueries(|node| match node {
             LogicalPlan::Join(join) => marks.join(join),
             LogicalPlan::Aggregate(aggregate) => marks.aggregate(aggregate),
+            LogicalPlan::Window(window) => marks.window(window),
             node => Ok(Transformed::no(node)),
         })?;
         let plan = plan.data.transform_up_with_subqueries(divisions)?.data;
@@ -194,6 +195,29 @@ impl Marks {
         let changed = Aggregate::try_new(with_columns(aggregate.input, marks)?, groups, values)?;
         Ok(Transformed::yes(named_as(LogicalPlan::Aggregate(changed), &aggregate.schema, |_, e| e)?))
     }
+
+    fn window(&self, window: Window) -> Result<Transformed<LogicalPlan>> {
+        if !window.window_expr.iter().any(has_subquery) {
+            return Ok(Transformed::no(LogicalPlan::Window(window)));
+        }
+        let (mut marks, mut values) = (vec![], vec![]);
+        for e in window.window_expr {
+            values.push(self.extract(e, |_, mark| {
+                marks.push(mark);
+                Ok(())
+            })?);
+        }
+        let (width, more) = (window.input.schema().fields().len(), marks.len());
+        let changed = LogicalPlan::Window(Window::try_new(values, with_columns(window.input, marks)?)?);
+        // Without the new columns.
+        let columns = changed.schema().columns();
+        let kept = window.schema.iter().enumerate().map(|(i, (qualifier, field))| {
+            let column = Expr::Column(columns[if i < width { i } else { i + more }].clone());
+            column.alias_qualified(qualifier.cloned(), field.name())
+        });
+        let plan = LogicalPlan::Projection(Projection::try_new(kept.collect(), Arc::new(changed))?);
+        Ok(Transformed::yes(plan))
+    }
 }
 
 fn with_columns(plan: Arc<LogicalPlan>, more: Vec<Expr>) -> Result<Arc<LogicalPlan>> {
@@ -216,8 +240,46 @@ fn wider(ty: &DataType, room: u8) -> Option<DataType> {
     }
 }
 
+/// The average over a window. What it gives is cast back, under the same name.
+fn window_averages(window: Window) -> Result<Transformed<LogicalPlan>> {
+    let (input, before) = (window.input.schema().clone(), window.schema.clone());
+    let first = input.fields().len();
+    let (mut values, mut changed) = (vec![], vec![]);
+    for (i, e) in window.window_expr.iter().enumerate() {
+        let done = e.clone().transform_down(|e| {
+            let Expr::WindowFunction(mut f) = e else { return Ok(Transformed::no(e)) };
+            let wide = match (&f.params.args[..], f.fun.name()) {
+                ([arg], "avg") => wider(&arg.get_type(input.as_ref())?, 14),
+                _ => None,
+            };
+            let yes = wide.is_some();
+            if let Some(wide) = wide {
+                f.params.args = vec![cast(f.params.args.remove(0), wide)];
+            }
+            Ok(Transformed::new(Expr::WindowFunction(f), yes, TreeNodeRecursion::Jump))
+        })?;
+        if done.transformed {
+            changed.push(first + i);
+        }
+        values.push(done.data);
+    }
+    if changed.is_empty() {
+        return Ok(Transformed::no(LogicalPlan::Window(window)));
+    }
+    let plan = LogicalPlan::Window(Window::try_new(values, window.input)?);
+    let plan = named_as(plan, &before, |i, e| match changed.contains(&i) {
+        true => cast(e, before.field(i).data_type().clone()),
+        false => e,
+    })?;
+    Ok(Transformed::yes(plan))
+}
+
 fn averages(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    let LogicalPlan::Aggregate(mut aggregate) = node else { return Ok(Transformed::no(node)) };
+    let mut aggregate = match node {
+        LogicalPlan::Aggregate(aggregate) => aggregate,
+        LogicalPlan::Window(window) => return window_averages(window),
+        node => return Ok(Transformed::no(node)),
+    };
     let before = aggregate.schema.clone();
     let first = before.fields().len() - aggregate.aggr_expr.len();
     let mut changed = vec![];

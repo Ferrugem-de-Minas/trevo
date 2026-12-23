@@ -288,6 +288,14 @@ async fn what_random_queries_found() {
             "select string_agg(vc, ',' order by vc), string_agg(vc, ',' order by id), string_agg(vc, ',' order by vc desc) from vendas.tipos",
             vec!["ABC,abc|abc,ABC|abc,ABC"],
         ),
+        // A subquery inside a window.
+        (
+            "select a.id, max(case when exists (select 1 from eventos.tipos b where b.id = a.id) then a.id else 0 end) over (), \
+             row_number() over (order by a.id in (select 3), a.id) from vendas.tipos a order by 1",
+            vec!["1|2|1", "2|2|2", "3|2|3"],
+        ),
+        // Rounded, not cut.
+        ("select avg(cast(t.n as decimal(9, 3))) over () from (values (1), (1), (0.675)) t(n) limit 1", vec!["0.8916667"]),
         // ClickHouse can't turn the larger number into the type of the decimal.
         ("select count(*) from eventos.tipos where n < u8 or n >= u8", vec!["2"]),
     ] {

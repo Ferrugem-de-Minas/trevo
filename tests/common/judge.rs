@@ -74,8 +74,8 @@ impl Value {
                 let places = |t: &str| t.split_once('.').map_or(0, |p| p.1.len()) as i32;
                 let trim =
                     |t: &str| if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t.into() };
-                // An average or a division, that never ends.
-                trim(x) == trim(y) || (places(x) > 6 && (close || (a - b).abs() <= 1.01 * 10f64.powi(-places(y).max(4))))
+                // An average or a division, that never ends: half of the last place.
+                trim(x) == trim(y) || (places(x) > 6 && (close || (a - b).abs() <= 0.501 * 10f64.powi(-places(y).max(4))))
             }
             _ => close || (a - b).abs() <= 1e-6,
         }
