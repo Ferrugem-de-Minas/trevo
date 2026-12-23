@@ -335,8 +335,8 @@ The rule that matters most: **sending a filter may bring extra rows, never fewer
 operator, the result with and without sending the filter.
 
 `tests/random.rs` writes queries and changes at random, over all the databases, and compares each result with the one of PostgreSQL
-over a copy of the data. They are new ones each time. A failure shows its seed: run it again with `TREVO_RANDOM_SEED=<seed>`, and
-`TREVO_RANDOM_QUERIES=1000` runs ten times as many.
+over a copy of the data. A push always runs the same ones; `gh workflow run ci` runs new ones over every database, without publishing.
+A failure shows its seed: run it again with `TREVO_RANDOM_SEED=<seed>`, and `TREVO_RANDOM_QUERIES=1000` runs ten times as many.
 
 ## License
 

@@ -1415,7 +1415,11 @@ impl<'a> Writer<'a> {
             .take(3)
             .map(|(name, k)| match (self.dice.below(4), k) {
                 (0, _) => format!("{name} = {}", self.expression(&own, *k, 1)),
-                (1, _) => format!("{name} = coalesce({}, excluded.{name})", self.named(&own[0], name)),
+                (1, _) => {
+                    // The same type on both sides: some databases keep a boolean as a number.
+                    let new = self.shapes[shape].column("excluded", name);
+                    format!("{name} = coalesce({}, {new})", self.named(&own[0], name))
+                }
                 (2, Int) => format!("{name} = {target}.k + excluded.{name}"),
                 _ => format!("{name} = excluded.{name}"),
             })

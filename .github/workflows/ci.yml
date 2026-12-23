@@ -6,13 +6,22 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Looks for new mistakes, without publishing anything: gh workflow run ci -f seed=123
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: The random queries to run; empty for new ones
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  # A push always runs the same random queries, so that it only fails for what it changed.
+  TREVO_RANDOM_SEED: ${{ github.event_name == 'workflow_dispatch' && (inputs.seed || github.run_id) || '51443753441' }}
 
 jobs:
   test:
@@ -39,8 +48,6 @@ jobs:
       - run: cargo test --locked
         env:
           TREVO_TEST_DATABASES: "1"
-          # New queries in every run. The same again: TREVO_RANDOM_SEED=... cargo test --test random
-          TREVO_RANDOM_SEED: ${{ github.run_id }}
           TREVO_TEST_ODBC: "1"
           TREVO_JAR: ${{ github.workspace }}/dist/bridge
           TREVO_TEST_DRIVERS: ${{ github.workspace }}/dist/drivers
@@ -77,7 +84,6 @@ jobs:
       - run: cargo test --locked --test servers -- ${{ matrix.tests }}
         env:
           TREVO_TEST_SERVERS: "1"
-          TREVO_RANDOM_SEED: ${{ github.run_id }}
           TREVO_JAR: ${{ github.workspace }}/dist/bridge
           TREVO_TEST_DRIVERS: ${{ github.workspace }}/dist/drivers
       - if: ${{ failure() }}

@@ -191,8 +191,9 @@ async fn ask(engine: &Engine, query: &Query, way: Way) -> Result<Vec<Vec<Value>>
         }
         Ok(found(&batches))
     };
-    // The tables are small: what takes this long would never end with the ones of a company.
-    let limit = std::time::Duration::from_secs(20);
+    // What takes this long would never end with the tables of a company. A subquery that compares
+    // every row with thousands of others needs more, without optimizations and in a slow machine.
+    let limit = std::time::Duration::from_secs(if sql.contains(".r_l") { 120 } else { 20 });
     tokio::time::timeout(limit, rows).await.unwrap_or_else(|_| Err(format!("still running after {limit:?}")))
 }
 

@@ -335,8 +335,8 @@ A regra mais importante: **mandar um filtro pode trazer linhas a mais, nunca a m
 valor e operador, o resultado com e sem o envio do filtro.
 
 O `tests/random.rs` escreve consultas e alterações aleatórias, sobre todos os bancos, e compara cada resultado com o do PostgreSQL
-sobre uma cópia dos dados. A cada vez são outras. Uma falha mostra a semente: repita com `TREVO_RANDOM_SEED=<semente>`, e
-`TREVO_RANDOM_QUERIES=1000` roda dez vezes mais.
+sobre uma cópia dos dados. Um push roda sempre as mesmas; `gh workflow run ci` roda outras, novas, em todos os bancos, sem publicar.
+Uma falha mostra a semente: repita com `TREVO_RANDOM_SEED=<semente>`, e `TREVO_RANDOM_QUERIES=1000` roda dez vezes mais.
 
 ## Licença
 
