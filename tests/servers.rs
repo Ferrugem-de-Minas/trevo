@@ -290,6 +290,9 @@ async fn sybase() {
     let apart = Config::from_toml(&format!("run_at_source = false\n{toml}")).unwrap();
     let apart = Engine::open(&apart, connector).await.unwrap();
     let t = "sybase.tipos";
+    for table in e.members.all()[0].tables.as_ref().unwrap() {
+        assert!(table.columns.iter().any(|c| c.pk.is_some()), "no key: {table:?}");
+    }
     assert_eq!(
         rows(&e, &format!("select id, i2, i8, f8, n, d, ts, bt, dt, vc, txt from {t} where id < 3 order by id")).await,
         [
@@ -327,11 +330,11 @@ async fn splunk() {
             format!("2026-02-28T13:{minute:02}:{:02}.000Z corrida={run} n={i} status={status} uri=\"/a b/{i}\"\n", i % 60)
         })
         .collect();
-    let url = "https://127.0.0.1:56089/services/receivers/simple?index=main&sourcetype=trevo&source=trevo";
-    // One request per event: this receiver doesn't break lines by itself for an unknown sourcetype.
-    let sending = events.lines().map(|line| http.post(url).basic_auth("admin", Some("Trevo-2026")).body(line.to_string()).send());
-    for answer in futures::future::join_all(sending).await {
-        assert!(answer.unwrap().status().is_success());
+    // One at a time and each from its own source, because Splunk joins what looks like the lines of one event.
+    for (i, line) in events.lines().enumerate() {
+        let url = format!("https://127.0.0.1:56089/services/receivers/simple?index=main&sourcetype=trevo&source=trevo{i}");
+        let answer = http.post(url).basic_auth("admin", Some("Trevo-2026")).body(line.to_string()).send().await.unwrap();
+        assert!(answer.status().is_success(), "{answer:?}");
     }
     let toml = format!("[sources]\nlogs = {source}");
     let config = Config::from_toml(&toml).unwrap();
@@ -347,8 +350,9 @@ async fn splunk() {
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    let native =
-        common::run(&e, "select * from remote('logs', 'search index=main | head 2')", vec![]).await.map(|b| common::text(&b));
+    let native = common::run(&e, "select * from remote('logs', 'search index=main | stats count, sum(linecount)')", vec![])
+        .await
+        .map(|b| common::text(&b));
     assert_eq!(found, ["300"], "{:?} {native:?}", e.members.all()[0].tables);
     let of =
         |rest: &str| format!("select n, status, uri from logs.main where corrida = '{run}' and {rest} order by cast(n as int)");

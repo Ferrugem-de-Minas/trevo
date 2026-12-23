@@ -169,9 +169,13 @@ final class Database {
         }
     }
 
+    private boolean sybase() {
+        return url.startsWith("jdbc:jtds:sybase:") || url.startsWith("jdbc:sybase:");
+    }
+
     private String home(Connection connection) throws SQLException {
         // Its drivers only know the database, which has the tables of everybody in this schema.
-        if (url.startsWith("jdbc:jtds:sybase:") || url.startsWith("jdbc:sybase:")) return "dbo";
+        if (sybase()) return "dbo";
         String schema = null;
         try {
             schema = connection.getSchema();
@@ -195,6 +199,8 @@ final class Database {
         if (!transactions) close();
         Connection connection = borrow(false);
         try {
+            // It refuses the procedure that knows the keys inside a transaction.
+            if (sybase()) connection.setAutoCommit(true);
             DatabaseMetaData meta = connection.getMetaData();
             String catalog = connection.getCatalog();
             Map<List<String>, Table> found = new LinkedHashMap<>();
