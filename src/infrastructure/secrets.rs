@@ -87,10 +87,15 @@ fn save(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
 }
 
-fn path() -> Result<PathBuf, String> {
+/// Where Trevo keeps what belongs to this user.
+pub fn folder() -> Option<PathBuf> {
     let set = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) { set("APPDATA") } else { set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config"))) };
-    Ok(dir.ok_or("can't find the home directory; set TREVO_KEY")?.join("trevo").join("key"))
+    Some(dir?.join("trevo"))
+}
+
+fn path() -> Result<PathBuf, String> {
+    Ok(folder().ok_or("can't find the home directory; set TREVO_KEY")?.join("key"))
 }
 
 #[cfg(test)]

@@ -148,4 +148,16 @@ impl Source for Remembered {
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         self.inner.begin().await
     }
+
+    async fn join(&self, id: &str) -> Result<Box<dyn Writer>, String> {
+        self.inner.join(id).await
+    }
+
+    async fn place(&self) -> Result<String, String> {
+        self.inner.place().await
+    }
+
+    async fn finish(&self, id: &str, save: bool) -> Result<bool, String> {
+        self.inner.finish(id, save).await
+    }
 }

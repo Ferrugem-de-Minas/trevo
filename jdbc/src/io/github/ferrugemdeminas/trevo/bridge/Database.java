@@ -120,6 +120,10 @@ final class Database {
         }
     }
 
+    boolean undoes() {
+        return transactions;
+    }
+
     void giveBack(Connection connection) {
         try {
             if (transactions) {

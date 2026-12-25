@@ -81,6 +81,16 @@ impl Mysql {
     }
 }
 
+/// Whether what was prepared stays after the connection ends: since MySQL 5.7.7 and MariaDB 10.5.
+fn keeps_promises(version: &str) -> bool {
+    let maria = version.to_lowercase().contains("mariadb");
+    // Older drivers needed MariaDB to say that it was MySQL 5.5.5.
+    let version = version.strip_prefix("5.5.5-").unwrap_or(version);
+    let mut numbers = version.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse().unwrap_or(0));
+    let version: [u32; 3] = std::array::from_fn(|_| numbers.next().unwrap_or(0));
+    version >= if maria { [10, 5, 0] } else { [5, 7, 7] }
+}
+
 fn column(name: String, native: String, nullable: bool, pk: Option<u16>) -> Column {
     let lower = native.to_lowercase();
     let base = lower.split(['(', ' ']).next().unwrap_or_default();
@@ -217,7 +227,71 @@ impl Source for Mysql {
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         let mut conn = connecting(MySqlConnection::connect_with(&self.options)).await?;
         conn.execute("START TRANSACTION").await.map_err(sql_error)?;
-        Ok(Box::new(Transaction(conn)))
+        Ok(Box::new(Transaction::simple(conn)))
+    }
+
+    async fn join(&self, id: &str) -> Result<Box<dyn Writer>, String> {
+        let mut conn = connecting(MySqlConnection::connect_with(&self.options)).await?;
+        if conn.execute(format!("XA START '{id}'").as_str()).await.is_err() {
+            // As in a Galera cluster. Alone, any transaction does: `place` is who refuses the others.
+            conn.execute("START TRANSACTION").await.map_err(sql_error)?;
+            return Ok(Box::new(Transaction::simple(conn)));
+        }
+        let ends = Ends {
+            commit: format!("XA END '{id}'; XA COMMIT '{id}' ONE PHASE"),
+            rollback: format!("XA END '{id}'; XA ROLLBACK '{id}'"),
+            prepare: format!("XA END '{id}'; XA PREPARE '{id}'"),
+            save: format!("XA COMMIT '{id}'"),
+            undo: format!("XA ROLLBACK '{id}'"),
+        };
+        Ok(Box::new(Transaction { conn, ends }))
+    }
+
+    async fn place(&self) -> Result<String, String> {
+        let mut conn = connecting(MySqlConnection::connect_with(&self.options)).await?;
+        let version: String = conn.fetch_one("SELECT VERSION()").await.and_then(|r| r.try_get_unchecked(0)).map_err(sql_error)?;
+        if !keeps_promises(&version) {
+            return Err(format!("the version {version} forgets a prepared transaction when its connection ends"));
+        }
+        let probe = "XA START 'trevo-probe'; XA END 'trevo-probe'; XA ROLLBACK 'trevo-probe'";
+        // Somebody else may be trying the same name at the same moment.
+        if let Err(e) = conn.execute(probe).await.map(|_| ()).or_else(|e| if code(&e) == "XAE08" { Ok(()) } else { Err(e) }) {
+            return Err(format!("this server refuses XA transactions: {}", sql_error(e)));
+        }
+        // The same server at another address is the same place.
+        let known = conn.fetch_optional("SHOW VARIABLES WHERE Variable_name IN ('server_uuid', 'server_uid')").await;
+        let known = known.ok().flatten().and_then(|r| r.try_get_unchecked::<String, _>(1).ok());
+        let _ = conn.close().await;
+        let server = known.unwrap_or_else(|| format!("{}:{}", self.options.get_host(), self.options.get_port()));
+        Ok(format!("MySQL {server}"))
+    }
+
+    async fn finish(&self, id: &str, save: bool) -> Result<bool, String> {
+        let mut conn = connecting(MySqlConnection::connect_with(&self.options)).await?;
+        let sql = format!("XA {} '{id}'", if save { "COMMIT" } else { "ROLLBACK" });
+        match conn.execute(sql.as_str()).await {
+            Ok(_) => return Ok(true),
+            Err(e) if code(&e) == "XAE04" => {}
+            Err(e) => return Err(sql_error(e)),
+        }
+        // Unknown may also mean that the connection that prepared it is still there.
+        let gone = match conn.fetch_all("XA RECOVER").await {
+            Ok(rows) => !rows.iter().any(|r| r.try_get_unchecked::<String, _>(3).is_ok_and(|data| data == id)),
+            // Without the permission to list them, only a server that never does that is certain.
+            Err(_) => {
+                let detached = conn.fetch_one("SELECT CONCAT(@@xa_detach_on_prepare)").await;
+                if !detached.is_ok_and(|r| r.try_get_unchecked::<String, _>(0).is_ok_and(|v| v == "1")) {
+                    return Err("Trevo can't know whether it is still there; the user needs XA_RECOVER_ADMIN".into());
+                }
+                true
+            }
+        };
+        let _ = conn.close().await;
+        if gone {
+            Ok(false)
+        } else {
+            Err("the connection that prepared it is still open".into())
+        }
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {
@@ -241,5 +315,20 @@ impl Source for Mysql {
             self.release(conn, sql, settings);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keeps_promises;
+
+    #[test]
+    fn versions() {
+        for good in ["8.4.13", "5.7.7-log", "10.11.19-MariaDB-ubu2204", "5.5.5-10.5.1-MariaDB", "9.0"] {
+            assert!(keeps_promises(good), "{good}");
+        }
+        for bad in ["5.7.6", "5.6.51", "10.4.34-MariaDB", "5.5.5-10.3.2-MariaDB", "?"] {
+            assert!(!keeps_promises(bad), "{bad}");
+        }
     }
 }

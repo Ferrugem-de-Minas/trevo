@@ -43,6 +43,7 @@ use super::overflow;
 use super::ports::{Connect, Definition, Settings, Source, SourceSettings};
 use super::rewrites::Rewrites;
 use super::syntax;
+use super::transaction::{Ledger, Transacted};
 use super::writes;
 
 const ONLY_QUERIES: &str = "this statement changes data, and only queries are allowed here";
@@ -102,10 +103,15 @@ pub struct Engine {
     /// How the databases write the functions of the user.
     translations: BTreeMap<String, BTreeMap<String, String>>,
     cache: Option<Cache>,
+    /// What was changed and not saved yet.
+    pub ledger: Arc<Ledger>,
+    /// What there is to tell about transactions that were interrupted.
+    pub recovered: Vec<String>,
 }
 
-async fn load(name: &str, settings: &SourceSettings, connector: &dyn Connect) -> Arc<Member> {
+async fn load(name: &str, settings: &SourceSettings, connector: &dyn Connect, ledger: &Arc<Ledger>) -> Arc<Member> {
     match connector.connect(settings) {
+        Ok(source) if settings.writable => read(name, settings, Arc::new(Transacted::new(name, source, ledger.clone()))).await,
         Ok(source) => read(name, settings, source).await,
         Err(e) => Arc::new(Member { name: name.into(), source: None, writable: settings.writable, tables: Err(e) }),
     }
@@ -144,10 +150,13 @@ impl Engine {
         let java = |name: &String| matches!(config.functions[name].local, Some(Definition::Java(_)));
         config.functions.keys().filter(|n| java(n) && !written.contains_key(*n)).for_each(|name| functions.forget(name));
         let members = Arc::new(Members::default());
-        let loading = config.sources.iter().map(|(name, settings)| load(name, settings, connector.as_ref()));
+        let ledger = Ledger::new(connector.journal());
+        let loading = config.sources.iter().map(|(name, settings)| load(name, settings, connector.as_ref(), &ledger));
         for member in futures::future::join_all(loading).await {
             members.put(member);
         }
+        let writable: Vec<_> = members.all().iter().filter(|m| m.writable).filter_map(|m| m.source.clone()).collect();
+        let recovered = ledger.recover(&writable).await;
 
         let mut session = SessionConfig::new()
             .with_information_schema(true)
@@ -223,12 +232,17 @@ impl Engine {
             functions,
             translations,
             cache: Cache::new(config.cache),
+            ledger,
+            recovered,
         })
     }
 
     /// Adds a source, or connects again to one that already exists.
     pub async fn put_source(&self, name: &str, settings: SourceSettings) -> Result<(), String> {
-        let member = load(name, &settings, self.connector.as_ref()).await;
+        if self.ledger.has(name) {
+            return Err(format!("source {name} has changes that are not saved; COMMIT or ROLLBACK first"));
+        }
+        let member = load(name, &settings, self.connector.as_ref(), &self.ledger).await;
         if let Err(e) = &member.tables {
             return Err(format!("source {name}: {e}"));
         }
@@ -250,7 +264,7 @@ impl Engine {
         let settings = settings.ok_or_else(|| format!("there is no source {name}; the sources are {}", self.members.names()))?;
         let member = match self.members.get(name).and_then(|m| m.source.clone()) {
             Some(source) => read(name, &settings, source).await,
-            None => load(name, &settings, self.connector.as_ref()).await,
+            None => load(name, &settings, self.connector.as_ref(), &self.ledger).await,
         };
         let failure = member.tables.as_ref().err().map(|e| format!("source {name}: {e}"));
         self.members.put(member);
@@ -259,12 +273,29 @@ impl Engine {
     }
 
     /// As the session was when it opened, for the next user of a pool.
-    pub fn reset(&self) {
+    pub async fn reset(&self) -> Result<(), String> {
+        self.ledger.rollback().await?;
+        self.ledger.autocommit(true).await?;
         self.members.drop_all_kept();
         self.run_at_source.store(self.initial.0, Ordering::Relaxed);
         self.counting.store(self.initial.1, Ordering::Relaxed);
         self.set_default(Some(String::new()), Some(String::new()));
         self.forget();
+        Ok(())
+    }
+
+    /// Without it, changes wait for `end`.
+    pub async fn autocommit(&self, on: bool) -> Result<(), String> {
+        let done = self.ledger.autocommit(on).await;
+        self.forget();
+        done
+    }
+
+    /// Saves or undoes the transaction.
+    pub async fn end(&self, save: bool) -> Result<(), String> {
+        let done = if save { self.ledger.commit().await } else { self.ledger.rollback().await };
+        self.forget();
+        done
     }
 
     /// A table that only this session has, by its name alone.
@@ -326,6 +357,13 @@ impl Engine {
         if let Some((name, value)) = setting(sql) {
             return self.set(&name, &value).map(|()| Outcome::Changed(0));
         }
+        if let Some(control) = control(sql) {
+            match control {
+                Control::Begin => self.ledger.begin().await,
+                Control::End(save) => self.end(save).await?,
+            }
+            return Ok(Outcome::Changed(0));
+        }
         if let Some((name, native)) = execute_on(sql) {
             if options.allow != Allow::Everything {
                 return Err(ONLY_QUERIES.into());
@@ -383,6 +421,7 @@ impl Engine {
             if allow == Allow::Queries || (allow == Allow::Rows && !extra.gives_rows()) {
                 return Err(DataFusionError::Plan(ONLY_QUERIES.into()));
             }
+            let _turn = self.ledger.turn().await;
             let run = changes::Run { ctx: &contexts.usual, members: &self.members, params };
             let done = run.statement(statement, extra, named).await;
             self.forget();
@@ -408,6 +447,7 @@ impl Engine {
             if allow != Allow::Everything {
                 return Err(DataFusionError::Plan(ONLY_QUERIES.into()));
             }
+            let _turn = self.ledger.turn().await;
             let changed = writes::write(&contexts.usual, dml, named).await;
             self.forget();
             return Ok(Outcome::Changed(changed?));
@@ -562,6 +602,14 @@ impl Engine {
             return Err(format!("source {name} is read-only; to allow changes, set writable = true for it in the configuration"));
         }
         let source = member.source.as_ref().ok_or_else(|| format!("source {name} is unavailable"))?;
+        let _turn = self.ledger.turn().await;
+        let within = self.ledger.active();
+        if within && !changes_rows(sql) {
+            // Many databases save everything before one of the others, without a word.
+            return Err("inside a transaction, EXECUTE ON only takes INSERT, UPDATE, DELETE, MERGE, REPLACE and WITH; \
+                 for the rest, COMMIT first and turn autocommit on"
+                .into());
+        }
         let run = async {
             let mut writer = source.begin().await?;
             let changed = writer.execute(sql).await?;
@@ -569,9 +617,19 @@ impl Engine {
             Ok(changed)
         };
         let changed = run.await.map_err(|e: String| format!("source {name}: {e}"))?;
+        if within {
+            self.forget();
+            return Ok(changed);
+        }
         // It may have created or changed tables.
         self.refresh(name).await?;
         Ok(changed)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.ledger.abandon();
     }
 }
 
@@ -600,6 +658,28 @@ fn setting(sql: &str) -> Option<(String, String)> {
     let rest = text.strip_prefix("set")?.strip_prefix(char::is_whitespace)?;
     let (name, value) = rest.split_once('=').or_else(|| rest.split_once(" to "))?;
     Some((name.trim().to_string(), value.trim().trim_matches('\'').to_string()))
+}
+
+enum Control {
+    Begin,
+    End(bool),
+}
+
+/// `BEGIN`, `COMMIT` and `ROLLBACK`, and their other names.
+fn control(sql: &str) -> Option<Control> {
+    let text = sql.trim().trim_end_matches(';').to_lowercase();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    Some(match words[..] {
+        ["begin"] | ["begin" | "start", "transaction"] | ["begin", "work"] => Control::Begin,
+        ["commit" | "end"] | ["commit", "work" | "transaction"] => Control::End(true),
+        ["rollback" | "abort"] | ["rollback", "work" | "transaction"] => Control::End(false),
+        _ => return None,
+    })
+}
+
+fn changes_rows(sql: &str) -> bool {
+    let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_lowercase();
+    matches!(word.as_str(), "insert" | "update" | "delete" | "merge" | "replace" | "with")
 }
 
 /// `EXECUTE ON source <SQL of that database>`

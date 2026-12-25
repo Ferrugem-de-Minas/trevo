@@ -228,6 +228,10 @@ impl Run<'_> {
         let aside = Aside::new(self.members, target.columns.to_vec(), &done.rows)?;
         let list: Vec<String> = returning.iter().map(SelectItem::to_string).collect();
         let plan = self.sql(&format!("SELECT {} FROM {} AS {}", list.join(", "), aside.sql(), extra.alias)).await?;
+        // It would see the change, which it doesn't outside a transaction.
+        if target.source.in_transaction() && writes::reads(&plan, &target.origin)? {
+            return fail(format!("inside a transaction, RETURNING can't have a query over {}", target.origin));
+        }
         let found = self.ctx.execute_logical_plan(plan).await?;
         let mut schema = found.schema().as_arrow().clone();
         schema.metadata.insert(CHANGED.to_string(), String::new());

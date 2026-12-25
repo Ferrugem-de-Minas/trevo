@@ -31,5 +31,6 @@ pub mod scan;
 mod single;
 mod syntax;
 mod texts;
+pub mod transaction;
 mod unordered;
 mod writes;

@@ -5,7 +5,7 @@ services:
     image: postgres:16-alpine
     network_mode: bridge
     # Nothing here has to survive a crash, and waiting for the disk makes the tests slow.
-    command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+    command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_prepared_transactions=50
     environment: { POSTGRES_PASSWORD: trevo, POSTGRES_USER: trevo, POSTGRES_DB: vendas }
     ports: ["127.0.0.1:56432:5432"]
     volumes: ["./fixtures/postgres.sql:/docker-entrypoint-initdb.d/01.sql:ro"]

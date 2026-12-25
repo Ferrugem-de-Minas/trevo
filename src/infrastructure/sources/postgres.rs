@@ -203,7 +203,54 @@ impl Source for Postgres {
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
         conn.execute("BEGIN").await.map_err(sql_error)?;
-        Ok(Box::new(Transaction(conn)))
+        Ok(Box::new(Transaction::simple(conn)))
+    }
+
+    async fn join(&self, id: &str) -> Result<Box<dyn Writer>, String> {
+        let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
+        conn.execute("BEGIN").await.map_err(sql_error)?;
+        let ends = Ends {
+            commit: "COMMIT".into(),
+            rollback: "ROLLBACK".into(),
+            prepare: format!("PREPARE TRANSACTION '{id}'"),
+            save: format!("COMMIT PREPARED '{id}'"),
+            undo: format!("ROLLBACK PREPARED '{id}'"),
+        };
+        Ok(Box::new(Transaction { conn, ends }))
+    }
+
+    async fn place(&self) -> Result<String, String> {
+        let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
+        let row = sqlx::query("select current_setting('max_prepared_transactions')::int, current_database()::text")
+            .persistent(false)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(sql_error)?;
+        if row.get::<i32, _>(0) == 0 {
+            return Err("this PostgreSQL has max_prepared_transactions = 0, which is how it comes; \
+                 its administrator has to set it to the number of connections, such as 100, and restart it"
+                .into());
+        }
+        let database: String = row.get(1);
+        // The same server at another address is the same place.
+        let server = "select system_identifier::text from pg_control_system()";
+        let server = sqlx::query_scalar(server).persistent(false).fetch_one(&mut conn).await;
+        let server = server.unwrap_or_else(|_| format!("{}:{}", self.options.get_host(), self.options.get_port()));
+        let _ = conn.close().await;
+        Ok(format!("{database} of the PostgreSQL {server}"))
+    }
+
+    async fn finish(&self, id: &str, save: bool) -> Result<bool, String> {
+        let mut conn = connecting(PgConnection::connect_with(&self.options)).await?;
+        let sql = format!("{} PREPARED '{id}'", if save { "COMMIT" } else { "ROLLBACK" });
+        let done = conn.execute(sql.as_str()).await;
+        let _ = conn.close().await;
+        match done {
+            Ok(_) => Ok(true),
+            // undefined_object
+            Err(e) if code(&e) == "42704" => Ok(false),
+            Err(e) => Err(sql_error(e)),
+        }
     }
 
     async fn stream(&self, sql: &str, columns: &[Column], out: Batches) -> Result<(), String> {

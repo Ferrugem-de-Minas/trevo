@@ -1,15 +1,22 @@
-**Joins that need a big PostgreSQL table are more than twice as fast.** Joining 1 million orders with 100,000 customers of a MySQL went from 0.5 to 0.2 seconds, with everything in one computer.
+**Change several databases together: all of them save, or none does.** `commit` and `rollback` now work, in one database or across PostgreSQL, MySQL and MariaDB.
 
-**Faster**
-- **PostgreSQL sends the rows in its binary format**, with less work for both sides. A server that doesn't copy rows is read as before.
-- **Big tables are read in parts, through up to 4 connections**, when a join, a group or a sort needs all their rows. All the parts see the same moment of the table, even while others change it. It needs PostgreSQL 14 or newer and a table with more than 100,000 rows.
-- Trevo first asks PostgreSQL how it would read the table. If an index finds the few rows that matter, nothing changes. A plain `select` still uses one connection, and gives the rows in the same order as before.
-- If the server has no room for more connections, one reads everything.
-- **Decimal numbers of any database** are converted without going through other texts.
+```sql
+begin;
+update sales.orders set status = 'paid' where id = 10;
+insert into crm.payments (order_id, amount) values (10, 250);
+commit;
+```
 
-**Fixed**
-- **A filter that computes something**, as `where a.x * 2 > 10`, could fail with an overflow over rows that the join leaves out. This was already in 0.4.5, but not in its notes.
+**New**
+- **Several statements in one transaction**, in every database that has them. In JDBC, `setAutoCommit(false)`, `commit()` and `rollback()` work as in any driver. Your connection sees its own changes, and a statement that fails is undone alone.
+- **One transaction across databases**, between PostgreSQL, MySQL 5.7.7 and MariaDB 10.5, or newer. PostgreSQL needs `max_prepared_transactions`, which comes turned off. A source that can't take part is refused before anything is saved.
+- **A crash in the middle of a `commit` doesn't leave half of it.** The next Trevo that opens the same sources ends it, and `trevo recover config.toml` does it right away.
 
-**Tests**: new ones compare a table read in parts with the same table read at once, move values between its rows during the reading, take away the connections, and stop queries in the middle.
+**Changed**
+- **With autocommit off, a change is only saved by `commit()`.** Before, each statement was saved as soon as it ran, even then. A program that turns autocommit off and never says `commit()` now loses its changes, as with any other driver.
+- `rollback()` undoes the changes, instead of being an error.
+- With autocommit off, `execute on` only takes changes to rows. For `create table` and others, turn it on.
 
-The [README](https://github.com/Ferrugem-de-Minas/trevo#readme) explains each part.
+**Tests**: new ones kill the program at different moments of a `commit` over three databases, open Trevo again and compare what each one saved.
+
+The [README](https://github.com/Ferrugem-de-Minas/trevo#transactions) explains each part.

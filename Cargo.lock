@@ -4334,7 +4334,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trevo"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "arrow-ipc",
  "async-trait",

@@ -155,7 +155,10 @@ final class Metadata {
     public String getURL() { return session.url; }
     public boolean isReadOnly() throws SQLException { return !session.writable(); }
     public boolean supportsBatchUpdates() { return true; }
-    public boolean supportsDataManipulationTransactionsOnly() { return false; }
+    public boolean supportsTransactions() { return true; }
+    public boolean supportsDataManipulationTransactionsOnly() { return true; }
+    public int getDefaultTransactionIsolation() { return Connection.TRANSACTION_READ_COMMITTED; }
+    public boolean supportsTransactionIsolationLevel(int level) { return level == Connection.TRANSACTION_READ_COMMITTED; }
     public String getDatabaseProductName() { return "Trevo"; }
     public String getDatabaseProductVersion() { return TrevoDriver.VERSION; }
     public int getDatabaseMajorVersion() { return TrevoDriver.MAJOR; }

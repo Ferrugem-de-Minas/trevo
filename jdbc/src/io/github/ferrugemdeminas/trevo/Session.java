@@ -19,7 +19,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
-/** java.sql.Connection. Each statement is saved by itself: no transaction covers several databases. */
+/** java.sql.Connection. The transactions are the ones of the engine, which may cover several databases. */
 final class Session {
     final TrevoConnection connection = Shim.of(TrevoConnection.class, this);
     /** What the program sees as the connection: a pool puts its own in front. */
@@ -32,8 +32,6 @@ final class Session {
     private volatile boolean closed;
     private boolean autoCommit = true;
     private boolean readOnly;
-    /** Changes since the program last said commit, which it may still believe it can undo. */
-    private volatile boolean changed;
     private String catalog = "";
     private String schema = "";
     private Catalog metadata;
@@ -66,11 +64,9 @@ final class Session {
                 if (empty || path.isEmpty()) Wire.put(out, pairs);
                 else Wire.put(out, path);
             });
-            for (int n = in.readInt(); n > 0; n--) {
-                SQLWarning warning = new SQLWarning("Source unavailable: " + Wire.text(in));
-                if (warnings == null) warnings = warning;
-                else warnings.setNextWarning(warning);
-            }
+            for (int n = in.readInt(); n > 0; n--) warn("Source unavailable: " + Wire.text(in));
+            // About transactions that a crash left halfway.
+            for (int n = in.readInt(); n > 0; n--) warn(Wire.text(in));
         } catch (IOException e) {
             wire.close();
             throw Wire.broken(e);
@@ -78,6 +74,12 @@ final class Session {
             wire.close();
             throw e;
         }
+    }
+
+    private void warn(String text) {
+        SQLWarning warning = new SQLWarning(text);
+        if (warnings == null) warnings = warning;
+        else warnings.setNextWarning(warning);
     }
 
     void check() throws SQLException {
@@ -174,8 +176,15 @@ final class Session {
 
     public void setAutoCommit(boolean value) throws SQLException {
         check();
+        if (value == autoCommit) return;
+        // Even when what was waiting can't be saved, which is an error, the mode changes.
         autoCommit = value;
-        changed = false;
+        transaction(value ? 1 : 0);
+    }
+
+    /** 0 and 1 turn autocommit off and on, 2 saves and 3 undoes. */
+    private void transaction(int how) throws SQLException {
+        wire.call(Wire.TRANSACTION, out -> out.writeByte(how));
     }
 
     public boolean getAutoCommit() throws SQLException {
@@ -185,14 +194,12 @@ final class Session {
 
     public void commit() throws SQLException {
         check();
-        changed = false;
+        transaction(2);
     }
 
     public void rollback() throws SQLException {
         check();
-        if (!changed) return;
-        changed = false;
-        throw new SQLException("There is nothing to undo: Trevo saves each statement as soon as it runs, and the last changes are already in the databases");
+        transaction(3);
     }
 
     public void setReadOnly(boolean value) throws SQLException {
@@ -217,7 +224,6 @@ final class Session {
     /** After a change, which may have created or dropped tables. */
     synchronized void changed() {
         metadata = null;
-        changed = !autoCommit;
     }
 
     // TrevoConnection
@@ -335,9 +341,10 @@ final class Session {
     /** As it was when it opened, for the next user of a pool. */
     void reset() throws SQLException {
         new ArrayList<>(open).forEach(Query::close);
-        setAutoCommit(true);
-        readOnly = false;
+        // What the last user didn't save is undone.
         wire.call(Wire.RESET, out -> {});
+        autoCommit = true;
+        readOnly = false;
         catalog = schema = "";
         forgetMetadata();
     }
@@ -348,7 +355,7 @@ final class Session {
 
     public int getTransactionIsolation() throws SQLException {
         check();
-        return Connection.TRANSACTION_NONE;
+        return Connection.TRANSACTION_READ_COMMITTED;
     }
 
     public void setHoldability(int holdability) {}

@@ -1,6 +1,7 @@
 //! INSERT, UPDATE and DELETE, whose values may come from any source.
 //!
-//! Each statement is one transaction in the database that is written to. When
+//! Each statement is one transaction in the database that is written to, or a part of the
+//! one of the session: see `transaction`. When
 //! the database can decide alone which rows to change, it gets the condition.
 //! Otherwise Trevo finds the rows, and changes them by primary key, checking
 //! that the values it based the change on are still there.
@@ -13,6 +14,7 @@ use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::catalog::TableProvider;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{cast, DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Projection, WriteOp};
@@ -392,9 +394,10 @@ async fn insert(ctx: &SessionContext, table: &RemoteTable, input: &Arc<LogicalPl
     let names: Vec<_> = picked.iter().map(|i| table.columns[*i].quoted(q)).collect();
     let head = format!("INSERT INTO {} ({}) VALUES ", table.from, names.join(", "));
     let mut source = rows(ctx, input.as_ref().clone()).await?;
-    // SQLite can't be written to while another connection reads it.
+    // SQLite can't be written to while another connection reads it. And inside a transaction
+    // of the session there is only one connection, to read and to write.
     let mut early = vec![];
-    if q == Dialect::Sqlite {
+    if q == Dialect::Sqlite || (table.source.in_transaction() && reads(input, &table.origin)?) {
         while let Some(batch) = source.next().await {
             early.push(Ok(batch?));
         }
@@ -423,6 +426,19 @@ async fn insert(ctx: &SessionContext, table: &RemoteTable, input: &Arc<LogicalPl
     }
     writer.commit().await.map_err(remote(table))?;
     Ok(total)
+}
+
+/// Whether the plan takes rows from the source.
+pub fn reads(plan: &LogicalPlan, origin: &str) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let provider = source_as_provider(&scan.source)?;
+            found |= provider.downcast_ref::<RemoteTable>().is_some_and(|t| *t.origin == *origin);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found)
 }
 
 /// ClickHouse doesn't tell how many rows a DELETE or an UPDATE changed.

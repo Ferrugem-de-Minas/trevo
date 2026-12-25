@@ -713,16 +713,16 @@ impl Writer for Changing {
         let (sql, columns) = (sql.to_string(), columns.to_vec());
         self.with(move |c| {
             let s = c.run(&sql)?;
-            let (mut done, mut batch) = (vec![], BatchBuilder::new(&columns));
+            let (mut done, mut batch) = (Held::default(), BatchBuilder::new(&columns));
             while s.next()? {
                 let row = columns.iter().enumerate().map(|(i, c)| s.value(i, c.ty()));
                 batch.push(&row.collect::<Result<Vec<_>, _>>()?)?;
                 if batch.rows == BATCH_ROWS {
-                    done.push(batch.finish()?);
+                    done.push(batch.finish()?)?;
                 }
             }
-            done.push(batch.finish()?);
-            Ok(done)
+            done.push(batch.finish()?)?;
+            Ok(done.batches)
         })
         .await
     }
@@ -736,5 +736,11 @@ impl Writer for Changing {
             }
         })
         .await
+    }
+
+    async fn rollback(mut self: Box<Self>) -> Result<(), String> {
+        let Some(connection) = self.0.take() else { return Ok(()) };
+        let _ = tokio::task::spawn_blocking(move || drop(connection)).await;
+        Ok(())
     }
 }

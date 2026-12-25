@@ -120,6 +120,8 @@ pub trait Callable: Send + Sync {
 
 /// Finds the adapter for a source.
 pub trait Connect: Send + Sync {
+    fn journal(&self) -> Arc<dyn Journal>;
+
     fn connect(&self, settings: &SourceSettings) -> Result<Arc<dyn Source>, String>;
 
     fn function(&self, settings: &JavaFunction) -> Arc<dyn Callable>;
@@ -194,6 +196,63 @@ pub trait Source: Send + Sync + std::fmt::Debug {
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         Err(format!("Trevo can't write to {}", self.product()))
     }
+
+    /// The same, for a transaction that may be saved together with others under this name.
+    async fn join(&self, _id: &str) -> Result<Box<dyn Writer>, String> {
+        self.begin().await
+    }
+
+    /// Whether changes wait for the end of a transaction of the session.
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
+    /// Which database this is, for whoever has to end a promise made there, if it can make any.
+    async fn place(&self) -> Result<String, String> {
+        Err(format!(
+            "{} can't take part in a transaction with other databases; PostgreSQL, MySQL and MariaDB can",
+            self.product()
+        ))
+    }
+
+    /// Ends what `Writer::prepare` promised, in a new connection. False when there is no such
+    /// promise, and an error when that can't be known.
+    async fn finish(&self, _id: &str, _save: bool) -> Result<bool, String> {
+        Err(format!("{} has no promises to end", self.product()))
+    }
+}
+
+/// What a transaction over several databases left in one of them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Branch {
+    /// The name of the source, for people.
+    pub source: String,
+    pub place: String,
+    pub id: String,
+}
+
+/// Remembers the transactions over several databases, so that a crash leaves none halfway.
+pub trait Journal: Send + Sync {
+    /// Written in the disk before it returns.
+    fn start(&self, branches: Vec<Branch>) -> Result<Box<dyn Record>, String>;
+
+    /// Those whose program is gone.
+    fn pending(&self) -> Vec<Box<dyn Record>>;
+}
+
+pub trait Record: Send + Sync {
+    fn branches(&self) -> &[Branch];
+
+    /// Whether they have to be saved. Otherwise, undone.
+    fn decided(&self) -> bool;
+
+    fn age(&self) -> std::time::Duration;
+
+    /// From here on they have to be saved. The error says whether it is certain that they don't.
+    fn decide(&mut self) -> Result<(), (String, bool)>;
+
+    /// Nothing is left to do.
+    fn close(self: Box<Self>);
 }
 
 /// A transaction. Dropping it before `commit` undoes what it did, in the
@@ -210,6 +269,41 @@ pub trait Writer: Send {
     }
 
     async fn commit(self: Box<Self>) -> Result<(), String>;
+
+    /// Whether the database can undo it.
+    fn undoes(&self) -> bool {
+        true
+    }
+
+    /// Undoes it now, instead of when the database notices that nobody is there.
+    async fn rollback(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Remembers this point, and forgets the one before. False when the database can't.
+    async fn mark(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Undoes what came after `mark`.
+    async fn back(&mut self) -> Result<(), String> {
+        Err("this source can't undo a part of a transaction".into())
+    }
+
+    /// Forgets the point of `mark`.
+    async fn keep(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Promises that the transaction can be saved, whatever happens. Only for a source with a `place`.
+    async fn prepare(&mut self) -> Result<(), String> {
+        Err("this source can't promise to save".into())
+    }
+
+    /// Ends what `prepare` promised.
+    async fn finish(&mut self, _save: bool) -> Result<(), String> {
+        Err("this source has no promises to end".into())
+    }
 }
 
 #[cfg(test)]

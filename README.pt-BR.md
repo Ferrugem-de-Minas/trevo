@@ -142,8 +142,8 @@ on conflict (cliente) do update set total = resumo.total + excluded.total return
 execute on metas create index por_cliente on resumo (cliente);
 ```
 
-- **Cada comando é uma transação** no banco que ele altera: ou grava tudo, ou nada. Não existe transação entre bancos nem
-  entre comandos, então um `rollback()` depois de uma alteração é um erro e não desfaz nada.
+- **Cada comando é uma transação** no banco que ele altera: ou grava tudo, ou nada. Para gravar vários juntos, veja
+  [Transações](#transações).
 - Quando a condição precisa de dados de outro banco, o Trevo altera as linhas pela chave primária. Se alguma delas
   mudou nesse meio-tempo, o comando falha e nada é gravado.
 - **`on conflict` e `returning` funcionam em todo banco que tem transações**, também nos que não têm esses comandos, como Oracle e SQL
@@ -155,6 +155,32 @@ execute on metas create index por_cliente on resumo (cliente);
 - O ClickHouse não tem transações: um INSERT que falha no meio deixa o que já foi enviado. UPDATE e DELETE precisam de uma
   condição que o ClickHouse consiga conferir sozinho.
 - MongoDB, Splunk e ServiceNow são só para leitura.
+
+## Transações
+
+```sql
+begin;
+update vendas.pedidos set status = 'pago' where id = 10;
+insert into crm.pagamentos (pedido_id, valor) values (10, 250);
+commit;
+```
+
+Ou os dois bancos gravam, ou nenhum. No JDBC, use `setAutoCommit(false)`, `commit()` e `rollback()` como em qualquer driver.
+
+- **Em um só banco**, funciona em todos os que têm transações. A sua conexão vê o que alterou, e as outras só depois do
+  `commit`. Um comando que falha é desfeito sozinho, e a transação continua; se o banco não souber fazer isso, só resta o `rollback`.
+- **Entre bancos**, funciona com PostgreSQL, MySQL (5.7.7 ou mais novo) e MariaDB (10.5 ou mais novo). Uma fonte que não pode participar é
+  recusada quando você tenta alterá-la, antes de gravar qualquer coisa.
+- **O PostgreSQL vem com isso desligado.** O administrador precisa colocar em `max_prepared_transactions` o número de conexões, como
+  100, e reiniciar o banco. Uma transação em um só banco não precisa disso.
+- **Se o programa ou o computador parar no meio de um `commit`**, o próximo Trevo que abrir as mesmas fontes termina o trabalho, sempre com o
+  mesmo resultado em todas. Até lá, as linhas alteradas ficam travadas; por isso, depois de uma queda, você pode rodar
+  `trevo recover config.toml`. Precisa ser o mesmo usuário do mesmo computador, com as fontes ainda `writable`: o que está pendente fica na
+  pasta `transactions`, ao lado da chave das senhas, ou na de `TREVO_TRANSACTIONS`. Não há senhas nela.
+- Enquanto os bancos gravam, outra conexão pode ver a alteração em um deles um instante antes do outro.
+- Dentro de uma transação, o que você lê de uma fonte que alterou fica na memória, até 512 MB por tabela, e o `execute on` só
+  aceita alterações de linhas: muitos bancos gravam tudo antes de um `create table`. O ClickHouse é recusado, porque não consegue
+  desfazer.
 
 ## Outras fontes
 
@@ -270,7 +296,7 @@ Um resultado que volta (`TYPE_SCROLL_INSENSITIVE`) guarda na memória do seu pro
 
 ## Bom saber
 
-- Cada tabela é lida na sua própria transação, então uma consulta entre bancos não vê todos no mesmo instante.
+- Cada tabela é lida na sua própria transação, exceto em uma fonte que a sua já alterou, então uma consulta entre bancos não vê todos no mesmo instante.
 - Uma conexão com PostgreSQL, MySQL ou MariaDB espera até 30 segundos pela próxima consulta, no máximo 4 em cada fonte, fora de
   qualquer transação. Até lá, o banco as conta como conectadas.
 - Uma tabela do PostgreSQL (14 ou mais novo) com mais de 100 mil linhas, que um join, um agrupamento ou uma ordenação precise inteira, é lida em partes

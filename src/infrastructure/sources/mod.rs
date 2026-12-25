@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 
-use crate::application::ports::{Batches, Callable, Connect, JavaFunction, Source, SourceSettings, Writer};
+use super::journal::Folder;
+use crate::application::ports::{Batches, Callable, Connect, JavaFunction, Journal, Source, SourceSettings, Writer};
 use crate::domain::dialect::{Ansi, Dialect};
 use crate::domain::types::{arrow_schema, type_args, ColType, Column, Filter, Key, Mapping, Table, WIDE_DECIMAL, X};
 use crate::domain::values::{BatchBuilder, Cells};
@@ -35,9 +36,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Connector {
     /// Started by the first source that needs it.
     bridge: Arc<jdbc::Bridge>,
+    journal: Arc<Folder>,
+}
+
+impl Connector {
+    /// Remembers the transactions over several databases in this folder.
+    pub fn keeping(folder: std::path::PathBuf) -> Self {
+        Self { journal: Arc::new(Folder(Some(folder))), ..Self::default() }
+    }
 }
 
 impl Connect for Connector {
+    fn journal(&self) -> Arc<dyn Journal> {
+        self.journal.clone()
+    }
+
     fn connect(&self, settings: &SourceSettings) -> Result<Arc<dyn Source>, String> {
         let url = settings.url.as_str();
         let source: Arc<dyn Source> = match url.split(':').next().unwrap_or_default() {
@@ -208,40 +221,122 @@ pub async fn wait_for_stops() {
     }
 }
 
+/// The rows that a transaction read, which wait in the memory for its connection to be free.
+#[derive(Default)]
+struct Held {
+    batches: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+const MOST_HELD: usize = 512 * 1024 * 1024;
+
+impl Held {
+    fn push(&mut self, batch: RecordBatch) -> Result<(), String> {
+        self.bytes += batch.get_array_memory_size();
+        if self.bytes > MOST_HELD {
+            return Err(
+                "more than 512 MB to read from a source that this transaction changed; COMMIT first, or ask for less".into()
+            );
+        }
+        self.batches.push(batch);
+        Ok(())
+    }
+}
+
+/// How each database ends a transaction.
+struct Ends {
+    commit: String,
+    rollback: String,
+    prepare: String,
+    /// What was prepared.
+    save: String,
+    undo: String,
+}
+
 /// A transaction over a sqlx connection that is already in one. Closing the
 /// connection without a COMMIT undoes it.
-struct Transaction<C>(C);
+struct Transaction<C> {
+    conn: C,
+    ends: Ends,
+}
+
+impl<C> Transaction<C> {
+    /// One that can't be prepared.
+    fn simple(conn: C) -> Self {
+        let none = String::new;
+        let ends = Ends { commit: "COMMIT".into(), rollback: "ROLLBACK".into(), prepare: none(), save: none(), undo: none() };
+        Self { conn, ends }
+    }
+}
 
 macro_rules! transaction {
     ($conn:ty) => {
         #[async_trait]
         impl Writer for Transaction<$conn> {
             async fn execute(&mut self, sql: &str) -> Result<u64, String> {
-                Ok(self.0.execute(sql).await.map_err(sql_error)?.rows_affected())
+                Ok(self.conn.execute(sql).await.map_err(sql_error)?.rows_affected())
             }
 
             async fn read(&mut self, sql: &str, columns: &[Column]) -> Result<Vec<RecordBatch>, String> {
-                let mut rows = sqlx::query(sql).persistent(false).fetch(&mut self.0);
-                let (mut done, mut batch) = (vec![], BatchBuilder::new(columns));
+                let mut rows = sqlx::query(sql).persistent(false).fetch(&mut self.conn);
+                let (mut done, mut batch) = (Held::default(), BatchBuilder::new(columns));
                 while let Some(row) = futures::StreamExt::next(&mut rows).await {
                     batch.push(&row.map_err(sql_error)?)?;
                     if batch.rows == BATCH_ROWS {
-                        done.push(batch.finish()?);
+                        done.push(batch.finish()?)?;
                     }
                 }
-                done.push(batch.finish()?);
-                Ok(done)
+                done.push(batch.finish()?)?;
+                Ok(done.batches)
             }
 
             async fn commit(mut self: Box<Self>) -> Result<(), String> {
-                self.0.execute("COMMIT").await.map_err(sql_error)?;
-                let _ = self.0.close().await;
+                self.conn.execute(self.ends.commit.as_str()).await.map_err(sql_error)?;
+                let _ = self.conn.close().await;
+                Ok(())
+            }
+
+            async fn rollback(mut self: Box<Self>) -> Result<(), String> {
+                // If it can't, closing does the same.
+                let _ = self.conn.execute(self.ends.rollback.as_str()).await;
+                let _ = self.conn.close().await;
+                Ok(())
+            }
+
+            async fn mark(&mut self) -> Result<bool, String> {
+                self.conn.execute("SAVEPOINT trevo").await.map_err(sql_error)?;
+                Ok(true)
+            }
+
+            async fn back(&mut self) -> Result<(), String> {
+                self.conn.execute("ROLLBACK TO SAVEPOINT trevo").await.map_err(sql_error)?;
+                self.keep().await
+            }
+
+            async fn keep(&mut self) -> Result<(), String> {
+                self.conn.execute("RELEASE SAVEPOINT trevo").await.map_err(sql_error)?;
+                Ok(())
+            }
+
+            async fn prepare(&mut self) -> Result<(), String> {
+                self.conn.execute(self.ends.prepare.as_str()).await.map_err(sql_error)?;
+                Ok(())
+            }
+
+            async fn finish(&mut self, save: bool) -> Result<(), String> {
+                let sql = if save { &self.ends.save } else { &self.ends.undo };
+                self.conn.execute(sql.as_str()).await.map_err(sql_error)?;
                 Ok(())
             }
         }
     };
 }
 use transaction;
+
+/// The code that the standard, or the database, gives to an error.
+fn code(e: &sqlx::Error) -> String {
+    e.as_database_error().and_then(|d| d.code()).unwrap_or_default().into_owned()
+}
 
 /// Implements `Cells` for a sqlx row whose query already converts the values.
 macro_rules! cells {

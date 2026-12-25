@@ -566,17 +566,24 @@ public class DriverTest {
             fails("read-only", () -> s.executeUpdate("delete from metas.metas"));
             c.setAutoCommit(false);
             c.rollback();
+            String left = "select count(*) n from a.t";
             equal(1, s.executeUpdate("delete from a.t where id = 5"));
-            fails("nothing to undo", c::rollback);
+            equal("3", rows(s.executeQuery(left), "n"));
+            c.rollback();
+            equal("4", rows(s.executeQuery(left), "n"));
+            equal(1, s.executeUpdate("delete from a.t where id = 5"));
             equal(1, s.executeUpdate("delete from a.t where id = 4"));
             c.commit();
             c.rollback();
+            equal("2", rows(s.executeQuery(left), "n"));
             String upsert = "insert into a.t (id, nome) values (?, 'novo') on conflict (id) do update set nome = excluded.nome returning id, nome";
             try (PreparedStatement q = c.prepareStatement(upsert)) {
                 q.setInt(1, 90);
                 equal("90|novo", rows(q.executeQuery(), "id", "nome"));
                 // It is a change, although it gives rows.
-                fails("nothing to undo", c::rollback);
+                c.rollback();
+                equal("0", rows(s.executeQuery("select count(*) n from a.t where id = 90"), "n"));
+                q.executeQuery().close();
                 fails("use executeQuery", q::executeUpdate);
             }
             equal(true, s.execute("delete from a.t where id = 90 returning nome"));
@@ -641,6 +648,18 @@ public class DriverTest {
             s.execute("execute on h create table t (id int primary key, nome varchar(20))");
             equal(1, s.executeUpdate("insert into h.t values (1, 'Ação')"));
             equal("Ação", rows(s.executeQuery("select nome from h.t where id = 1"), "nome"));
+            String all = "select id from h.t order by id";
+            c.setAutoCommit(false);
+            equal(1, s.executeUpdate("insert into h.t values (2, 'b')"));
+            // Only the statement that fails is undone.
+            fails("", () -> s.executeUpdate("insert into h.t values (3, 'c'), (1, 'again')"));
+            equal("1 2", rows(s.executeQuery(all), "id"));
+            c.rollback();
+            equal("1", rows(s.executeQuery(all), "id"));
+            equal(1, s.executeUpdate("insert into h.t values (4, 'd')"));
+            // As JDBC says, this saves.
+            c.setAutoCommit(true);
+            equal("1 4", rows(s.executeQuery(all), "id"));
         }
     }
 

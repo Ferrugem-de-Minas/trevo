@@ -116,6 +116,10 @@ impl Writer for Direct {
     async fn commit(self: Box<Self>) -> Result<(), String> {
         Ok(())
     }
+
+    fn undoes(&self) -> bool {
+        false
+    }
 }
 
 /// `Nullable(LowCardinality(X))` -> `X`.

@@ -52,6 +52,8 @@ mod op {
     pub const RESET: u8 = 15;
     /// Writes one more source in a configuration file.
     pub const SAVE_SOURCE: u8 = 16;
+    /// How a transaction begins and ends.
+    pub const TRANSACTION: u8 = 17;
 }
 
 struct Cursor {
@@ -144,6 +146,10 @@ pub async fn serve(input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + 
             let _ = answers.send(answer).await;
         });
     }
+    // A COMMIT in several databases may be halfway.
+    if let Ok(engine) = server.engine().await {
+        engine.ledger.quiet().await;
+    }
     running.shutdown().await;
     drop((server, answers));
     let _ = writer.await;
@@ -174,6 +180,8 @@ impl Server {
                 }
                 put_u32(&mut out, failures.len() as u32);
                 failures.iter().for_each(|f| put_str(&mut out, f));
+                put_u32(&mut out, engine.recovered.len() as u32);
+                engine.recovered.iter().for_each(|r| put_str(&mut out, r));
                 *self.engine.write().await = Some(Arc::new(engine));
             }
             op::METADATA => metadata(&*self.engine().await?, &mut out),
@@ -283,7 +291,14 @@ impl Server {
             }
             op::RESET => {
                 self.arriving.lock().unwrap().clear();
-                self.engine().await?.reset();
+                self.engine().await?.reset().await?;
+            }
+            op::TRANSACTION => {
+                let engine = self.engine().await?;
+                match r.u8()? {
+                    how @ (0 | 1) => engine.autocommit(how == 1).await?,
+                    how => engine.end(how == 2).await?,
+                }
             }
             // Its columns, then its rows as many times as needed, then the end.
             op::PUT_TABLE => {

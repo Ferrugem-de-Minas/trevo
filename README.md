@@ -142,8 +142,8 @@ on conflict (customer) do update set total = summary.total + excluded.total retu
 execute on goals create index by_customer on summary (customer);
 ```
 
-- **Each statement is a transaction** in the database that it changes: it is saved whole or not at all. There is no
-  transaction across databases or across statements, so `rollback()` after a change is an error and undoes nothing.
+- **Each statement is a transaction** in the database that it changes: it is saved whole or not at all. To save several together,
+  see [Transactions](#transactions).
 - When the condition needs data from another database, Trevo changes the rows by primary key. If one of them
   changed in the meantime, the statement fails and nothing is saved.
 - **`on conflict` and `returning` work in every database that has transactions**, also in those without them, such as Oracle and SQL
@@ -155,6 +155,32 @@ execute on goals create index by_customer on summary (customer);
 - ClickHouse has no transactions: an INSERT that fails halfway leaves what was already sent. UPDATE and DELETE need a
   condition that ClickHouse can check by itself.
 - MongoDB, Splunk and ServiceNow are only read.
+
+## Transactions
+
+```sql
+begin;
+update sales.orders set status = 'paid' where id = 10;
+insert into crm.payments (order_id, amount) values (10, 250);
+commit;
+```
+
+Both databases save, or neither does. In JDBC, use `setAutoCommit(false)`, `commit()` and `rollback()` as with any driver.
+
+- **In one database**, it works in every one that has transactions. Your connection sees what it changed, and the others only after the
+  `commit`. A statement that fails is undone alone, and the transaction goes on; if the database can't do that, only `rollback` is left.
+- **Across databases**, it works between PostgreSQL, MySQL (5.7.7 or newer) and MariaDB (10.5 or newer). A source that can't take part is
+  refused when you try to change it, before anything is saved.
+- **PostgreSQL comes with this turned off.** Its administrator has to set `max_prepared_transactions` to the number of connections, such as
+  100, and restart it. A transaction in a single database doesn't need it.
+- **If the program or the computer stops in the middle of a `commit`**, the next Trevo that opens the same sources ends it, always with the
+  same result in all of them. Until then the changed rows stay locked, so after a crash you can run `trevo recover config.toml`. It has to be
+  the same user of the same computer, with the sources still `writable`: what is pending is kept in the folder `transactions`, next to
+  the key of the passwords, or in the one of `TREVO_TRANSACTIONS`. It has no passwords.
+- While the databases save, another connection may see the change in one of them an instant before the other.
+- Inside a transaction, what you read from a source that you changed waits in the memory, up to 512 MB for each table, and
+  `execute on` only takes changes to rows: many databases save everything before a `create table`. ClickHouse is refused, because it
+  can't undo.
 
 ## Other sources
 
@@ -270,7 +296,7 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 
 ## Good to know
 
-- Each table is read in its own transaction, so a query across databases doesn't see all of them at the same instant.
+- Each table is read in its own transaction, except in a source that yours already changed, so a query across databases doesn't see all of them at the same instant.
 - A connection to PostgreSQL, MySQL or MariaDB waits up to 30 seconds for the next query, at most 4 in each source, outside any
   transaction. Until then the database counts them as connected.
 - A PostgreSQL table (14 or newer) with more than 100,000 rows, that a join, a group or a sort needs whole, is read in parts through up to

@@ -40,6 +40,8 @@ mod op {
     pub const DISCARD: u8 = 10;
     pub const CALL: u8 = 11;
     pub const READ: u8 = 12;
+    pub const MARK: u8 = 13;
+    pub const BACK: u8 = 14;
 }
 
 type Answer = Result<Vec<u8>, String>;
@@ -387,7 +389,9 @@ impl Source for Jdbc {
 
     async fn begin(&self) -> Result<Box<dyn Writer>, String> {
         let answer = self.call(op::BEGIN, |_| {}).await?;
-        Ok(Box::new(Transaction { id: In(&answer).u32()?.to_be_bytes(), bridge: self.bridge.clone(), open: true }))
+        let mut answer = In(&answer);
+        let (id, undoes) = (answer.u32()?.to_be_bytes(), answer.u8()? != 0);
+        Ok(Box::new(Transaction { id, undoes, bridge: self.bridge.clone(), open: true }))
     }
 }
 
@@ -520,6 +524,7 @@ fn put_value(out: &mut Vec<u8>, value: Value) {
 
 struct Transaction {
     id: [u8; 4],
+    undoes: bool,
     bridge: Arc<Bridge>,
     open: bool,
 }
@@ -540,13 +545,13 @@ impl Writer for Transaction {
         let cursor = NEXT_CURSOR.fetch_add(1, Ordering::Relaxed).to_be_bytes();
         args.extend(cursor);
         self.bridge.call(op::READ, &args).await?;
-        let mut done = vec![];
+        let mut done = Held::default();
         loop {
             let page = self.bridge.call(op::FETCH, &cursor).await?;
             let (mut batch, more) = In(&page).page(columns)?;
-            done.push(batch.finish()?);
+            done.push(batch.finish()?)?;
             if !more {
-                return Ok(done);
+                return Ok(done.batches);
             }
         }
     }
@@ -554,6 +559,23 @@ impl Writer for Transaction {
     async fn commit(mut self: Box<Self>) -> Result<(), String> {
         self.open = false;
         self.bridge.call(op::COMMIT, &self.id).await.map(|_| ())
+    }
+
+    fn undoes(&self) -> bool {
+        self.undoes
+    }
+
+    async fn rollback(mut self: Box<Self>) -> Result<(), String> {
+        self.open = false;
+        self.bridge.call(op::CLOSE, &self.id).await.map(|_| ())
+    }
+
+    async fn mark(&mut self) -> Result<bool, String> {
+        Ok(In(&self.bridge.call(op::MARK, &self.id).await?).u8()? != 0)
+    }
+
+    async fn back(&mut self) -> Result<(), String> {
+        self.bridge.call(op::BACK, &self.id).await.map(|_| ())
     }
 }
 
