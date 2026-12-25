@@ -51,14 +51,18 @@ pub fn clean(text: &str) -> String {
     out
 }
 
+pub fn without(schema: &Schema) -> Schema {
+    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_name(clean(f.name()))).collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
 /// The rows with the names that the query asked for.
 pub fn restore(rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
     let schema = rows.schema();
     if !schema.fields().iter().any(|f| f.name().contains(MARK)) {
         return rows;
     }
-    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_name(clean(f.name()))).collect();
-    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let schema = Arc::new(without(&schema));
     let named = schema.clone();
     let rows = rows.map(move |batch| {
         let batch = batch?;

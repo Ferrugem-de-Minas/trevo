@@ -59,6 +59,58 @@ impl Extra {
     }
 }
 
+/// The table that a change names, as it was written.
+fn changed(statement: &Statement) -> String {
+    let Statement::Statement(statement) = statement else { return String::new() };
+    let of_factor = |factor: &TableFactor| match factor {
+        TableFactor::Table { name, .. } => name.to_string(),
+        _ => String::new(),
+    };
+    match statement.as_ref() {
+        ast::Statement::Insert(insert) => insert.table.to_string(),
+        ast::Statement::Update(update) => of_factor(&update.table.relation),
+        ast::Statement::Delete(delete) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
+            from.first().map_or(String::new(), |t| of_factor(&t.relation))
+        }
+        _ => String::new(),
+    }
+}
+
+/// Queries that aren't meant to run, only to be planned: they have the types of the parameters
+/// in ON CONFLICT, and the columns that RETURNING gives. `statement` no longer has the `extra`.
+pub struct Outline {
+    pub conflict: Option<String>,
+    pub returning: Option<String>,
+}
+
+pub fn outline(statement: &Statement, extra: &Extra) -> Outline {
+    let (table, alias) = (changed(statement), &extra.alias);
+    let own = |e: &Expr| {
+        let mut e = e.clone();
+        let _ = ast::visit_expressions_mut(&mut e, |e| {
+            if let Expr::CompoundIdentifier(path) = e {
+                if path.len() == 2 && fold(&path[0]) == "excluded" {
+                    path[0] = alias.clone();
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        e.to_string()
+    };
+    let update = extra.conflict.as_ref().and_then(|c| c.update.as_ref());
+    let conflict = update.map(|(assignments, condition)| {
+        let set: Vec<String> = assignments.iter().map(|a| format!("{} = {}", a.target, own(&a.value))).collect();
+        let condition = condition.as_ref().map(|c| format!(" WHERE {}", own(c))).unwrap_or_default();
+        format!("UPDATE {table} AS {alias} SET {}{condition}", set.join(", "))
+    });
+    let returning = extra.returning.as_ref().map(|list| {
+        let list: Vec<String> = list.iter().map(SelectItem::to_string).collect();
+        format!("SELECT {} FROM {table} AS {alias}", list.join(", "))
+    });
+    Outline { conflict, returning }
+}
+
 /// Takes it out of the statement. Nothing when there isn't any.
 pub fn extra(statement: &mut Statement) -> Result<Option<Extra>> {
     let Statement::Statement(statement) = statement else { return Ok(None) };

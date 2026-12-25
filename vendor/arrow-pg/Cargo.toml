@@ -1,0 +1,30 @@
+[package]
+name = "arrow-pg"
+description = "Arrow data mapping and encoding/decoding for Postgres"
+version = "0.17.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/datafusion-contrib/datafusion-postgres"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+default = ["datafusion"]
+arrow = []
+datafusion = []
+pgvector = []
+postgis = []
+
+[dependencies]
+arrow-schema = { version = "60", features = ["canonical_extension_types"] }
+bytes = "1.11.1"
+chrono = { version = "0.4", features = ["std"] }
+datafusion = { version = "56", default-features = false, features = ["sql"] }
+futures = "0.3"
+pg_interval = "0.6"
+pgwire = { version = "0.44", default-features = false, features = ["server-api", "pg-ext-types", "pg-type-chrono", "pg-type-uuid"] }
+postgres-types = "0.2"
+rust_decimal = { version = "1.42", features = ["db-postgres"] }
+uuid = "1"

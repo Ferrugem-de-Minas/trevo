@@ -4,7 +4,8 @@
 
 One SQL query across several databases: PostgreSQL, MySQL/MariaDB, ClickHouse, SQLite, MongoDB, Splunk, ServiceNow,
 spreadsheets, text files and any other that has a JDBC or ODBC driver, such as Oracle and SQL Server.
-Trevo is a JDBC driver, so it works in DBeaver and in other programs that accept JDBC drivers. The engine is written in Rust.
+Trevo is a JDBC driver, so it works in DBeaver and in other programs that accept JDBC drivers. For the others, it can be
+[a PostgreSQL server](#without-jdbc-as-a-postgresql-server). The engine is written in Rust.
 
 ```sql
 select c.name, count(*) as visits, sum(o.total) as spent
@@ -294,6 +295,33 @@ Without a file, the options are properties: `source.sales` = `postgres://…`, `
 
 A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read in the memory of your program.
 
+## Without JDBC: as a PostgreSQL server
+
+Programs that have no JDBC, such as Metabase, Grafana, Power BI, psql and anything in Python, Go or Node, can use Trevo as if it were one PostgreSQL:
+
+```sh
+java -jar trevo-jdbc-….jar postgres trevo.toml
+# Trevo is a PostgreSQL at 127.0.0.1:5433. To connect: psql postgres://trevo:1d9f…@127.0.0.1:5433/trevo
+```
+
+Each source is a schema: `select * from sales.orders`. The ones that aren't in the default schema of their database are in
+`"source.schema"`, such as `"sales.archive".orders`. Tables, columns and primary keys appear in the lists of those programs.
+
+| Variable | What |
+| --- | --- |
+| `TREVO_PASSWORD` | the password; without it, a new one is written on the screen every time |
+| `TREVO_USER` | the only user, `trevo` when it isn't there |
+| `TREVO_TLS_CERT`, `TREVO_TLS_KEY` | files in PEM, to accept encrypted connections |
+
+- **Whoever connects can do what your `trevo.toml` can**, including changes in the sources with `writable = true`. Only this computer reaches
+  the address, unless you choose another one: `postgres trevo.toml 0.0.0.0:5433`. Then set a password and TLS.
+- **Transactions** are the ones [above](#transactions), with `begin`, `commit` and `rollback`. As in PostgreSQL, after an error only `rollback` is left.
+  Several changes sent in one text without `begin` are saved together. `rollback to savepoint` works while nothing was changed after the savepoint; otherwise it is an error, and
+  `rollback` undoes everything.
+- **There is no** `copy`, `listen`, arrays as parameters, nor foreign keys in the lists. Cursors only go forward. A query can't have the
+  catalog (`pg_catalog`, `information_schema`) and your tables at once.
+- It takes up to 100 connections, each with its own `memory_limit_mb`. A new connection may take a minute to see a table created outside Trevo.
+
 ## Good to know
 
 - Each table is read in its own transaction, except in a source that yours already changed, so a query across databases doesn't see all of them at the same instant.
@@ -333,6 +361,7 @@ A result that goes back (`TYPE_SCROLL_INSENSITIVE`) keeps the rows it has read i
 cargo install --git https://github.com/Ferrugem-de-Minas/trevo
 trevo demo shop                        # a sample, in the folder shop
 trevo query trevo.toml "select * from sales.orders limit 5"
+trevo postgres trevo.toml              # as a PostgreSQL server
 ```
 
 ## Development
@@ -350,6 +379,8 @@ jdbc/test.sh                         # builds the JAR and tests it through JDBC,
 | `src/application/` | the engine: what goes to each database, writes, functions, cache |
 | `src/infrastructure/` | the configuration, the encrypted passwords and one connector per kind of source |
 | `src/interface/protocol.rs`, `jdbc/src/…/Wire.java` | the two sides of the conversation between the engine and the driver |
+| `src/interface/postgres/` | the PostgreSQL server: its protocol, its types and its catalog |
+| `vendor/` | two crates by other people, with fewer dependencies |
 | `jdbc/src/` | the JDBC driver, with no dependencies |
 | `jdbc/src/…/bridge/` | the Java process that runs the JDBC drivers of other databases and your functions |
 | `jdbc/squirrel/` | the plugin of SQuirreL SQL Client |

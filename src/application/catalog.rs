@@ -72,6 +72,14 @@ impl Members {
         self.0.read().unwrap().keys().cloned().collect::<Vec<_>>().join(", ")
     }
 
+    /// `sales.audit` as the source and its schema, when it is one.
+    pub fn split<'a>(&self, name: &'a str) -> Option<(&'a str, &'a str)> {
+        let all = self.0.read().unwrap();
+        name.match_indices('.')
+            .map(|(i, _)| (&name[..i], &name[i + 1..]))
+            .find(|(source, schema)| all.get(*source).is_some_and(|m| m.tables.iter().flatten().any(|t| t.schema == *schema)))
+    }
+
     pub fn put(&self, member: Arc<Member>) {
         self.0.write().unwrap().insert(member.name.clone(), member);
     }

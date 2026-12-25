@@ -23,8 +23,8 @@ use crate::application::engine::{message, Allow, Engine, Options, Outcome, Watch
 use crate::application::estimates::Step;
 use crate::application::kept::Keeping;
 use crate::domain::json;
-use crate::domain::types::{ColType, Column, WIDE_DECIMAL};
-use crate::domain::values::{parse_decimal, BatchBuilder, Value};
+use crate::domain::types::{ColType, Column};
+use crate::domain::values::{decimal_param, BatchBuilder, Value};
 use crate::infrastructure::config::{self, Config};
 use crate::infrastructure::sources::Connector;
 
@@ -488,19 +488,6 @@ impl Reader<'_> {
             t => return Err(format!("unknown parameter type {t}")),
         })
     }
-}
-
-/// The smallest decimal type that holds the number.
-fn decimal_param(text: &str) -> Result<ScalarValue, String> {
-    let scale = text.split_once('.').map_or(0, |(_, f)| f.len());
-    let digits = text.bytes().filter(u8::is_ascii_digit).count();
-    if digits <= 38 {
-        let v = parse_decimal(text, 38, scale as i8)?;
-        let precision = digits.max(scale).max(1) as u8;
-        return Ok(ScalarValue::Decimal128(v.to_i128(), precision, scale as i8));
-    }
-    let ColType::Decimal(p, s) = WIDE_DECIMAL else { unreachable!() };
-    Ok(ScalarValue::Decimal256(Some(parse_decimal(text, p, s)?), p, s))
 }
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {

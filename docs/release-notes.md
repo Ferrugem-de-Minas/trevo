@@ -1,22 +1,18 @@
-**Change several databases together: all of them save, or none does.** `commit` and `rollback` now work, in one database or across PostgreSQL, MySQL and MariaDB.
+**Use your databases together from any program that talks to PostgreSQL**: Metabase, Grafana, Power BI, psql, Python, Go, Node and others that have no JDBC.
 
-```sql
-begin;
-update sales.orders set status = 'paid' where id = 10;
-insert into crm.payments (order_id, amount) values (10, 250);
-commit;
+```sh
+java -jar trevo-jdbc-0.6.0.jar postgres trevo.toml
 ```
 
+It writes the address and the password to connect. Each source of your `trevo.toml` is a schema, so `select * from sales.orders join crm.customers …` works there too.
+
 **New**
-- **Several statements in one transaction**, in every database that has them. In JDBC, `setAutoCommit(false)`, `commit()` and `rollback()` work as in any driver. Your connection sees its own changes, and a statement that fails is undone alone.
-- **One transaction across databases**, between PostgreSQL, MySQL 5.7.7 and MariaDB 10.5, or newer. PostgreSQL needs `max_prepared_transactions`, which comes turned off. A source that can't take part is refused before anything is saved.
-- **A crash in the middle of a `commit` doesn't leave half of it.** The next Trevo that opens the same sources ends it, and `trevo recover config.toml` does it right away.
+- **Trevo as a PostgreSQL server**, with parameters, transactions, cursors, cancelling and time limits. A `commit` across PostgreSQL, MySQL and MariaDB saves in all of them or in none, as in the JDBC driver.
+- **Tables, columns and primary keys appear in the lists** of the programs that connect.
+- Only this computer reaches it unless you choose another address. The password is always required, and TLS is available.
 
-**Changed**
-- **With autocommit off, a change is only saved by `commit()`.** Before, each statement was saved as soon as it ran, even then. A program that turns autocommit off and never says `commit()` now loses its changes, as with any other driver.
-- `rollback()` undoes the changes, instead of being an error.
-- With autocommit off, `execute on` only takes changes to rows. For `create table` and others, turn it on.
+**Limits**: there is no `copy`, `listen`, arrays as parameters or foreign keys in the lists, and `rollback to savepoint` only works if nothing was changed after the savepoint.
 
-**Tests**: new ones kill the program at different moments of a `commit` over three databases, open Trevo again and compare what each one saved.
+**Tests**: the values of each type were compared with a real PostgreSQL, through psql, the PostgreSQL JDBC driver, psycopg, asyncpg and SQLAlchemy. The queries that DBeaver, Metabase, Grafana, pgAdmin and pgcli send to list the tables were tested too, but not those programs themselves.
 
-The [README](https://github.com/Ferrugem-de-Minas/trevo#transactions) explains each part.
+Nothing changes in the JDBC driver. The [README](https://github.com/Ferrugem-de-Minas/trevo#without-jdbc-as-a-postgresql-server) explains each part.

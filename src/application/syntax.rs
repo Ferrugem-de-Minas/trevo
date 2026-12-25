@@ -2,6 +2,7 @@
 //! other databases.
 
 use std::any::TypeId;
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
@@ -17,6 +18,7 @@ use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::Token;
 
 use super::moments;
+use crate::domain::types::ColType;
 
 /// The generic dialect, where XOR joins conditions as AND and OR do, and where
 /// `CAST(x, 'type')` works too.
@@ -208,6 +210,80 @@ pub fn typed(statement: &mut Statement, params: &[ScalarValue]) {
         }
         ControlFlow::Continue(())
     });
+}
+
+/// In the place of a parameter whose type nobody knows yet.
+pub const UNKNOWN: ScalarValue = ScalarValue::Utf8View(None);
+
+/// A parameter of a type, for `typed`.
+pub fn example(ty: ColType) -> ScalarValue {
+    match ty {
+        ColType::Bool => ScalarValue::Boolean(None),
+        ColType::Int16 | ColType::Int32 | ColType::Int64 => ScalarValue::Int64(None),
+        ColType::Float32 | ColType::Float64 => ScalarValue::Float64(None),
+        ColType::Decimal(p, s) => ScalarValue::Decimal256(None, p, s),
+        ColType::Date => ScalarValue::Date32(None),
+        ColType::Time => ScalarValue::Time64Microsecond(None),
+        ColType::Timestamp => ScalarValue::TimestampMicrosecond(None, None),
+        ColType::TimestampTz => ScalarValue::TimestampMicrosecond(None, Some("UTC".into())),
+        ColType::Text => ScalarValue::Utf8(None),
+        ColType::Binary => ScalarValue::Binary(None),
+    }
+}
+
+fn of_cast(ty: &ast::DataType) -> Option<ColType> {
+    use ast::DataType as T;
+    use ast::TimezoneInfo::{Tz, WithTimeZone};
+    Some(match ty {
+        T::Timestamp(_, Tz | WithTimeZone) => ColType::TimestampTz,
+        T::Timestamp(..) | T::Datetime(_) => ColType::Timestamp,
+        T::Time(..) => ColType::Time,
+        T::Int2(_) => ColType::Int16,
+        T::Int4(_) => ColType::Int32,
+        T::Int8(_) => ColType::Int64,
+        T::Float4 => ColType::Float32,
+        T::Float8 => ColType::Float64,
+        other => ColType::parse(&other.to_string())?,
+    })
+}
+
+/// The types that the statement itself gives to its parameters: `$1::int`, `cast($1 as int)`.
+pub fn casts(statement: &Statement) -> BTreeMap<usize, ColType> {
+    let inner = match statement {
+        Statement::Statement(inner) => inner,
+        Statement::Explain(e) => return casts(&e.statement),
+        _ => return BTreeMap::new(),
+    };
+    let mut found = BTreeMap::new();
+    let _ = ast::visit_expressions(inner.as_ref(), |e| {
+        if let Expr::Cast { expr, data_type, .. } = e {
+            if let Expr::Value(ast::ValueWithSpan { value: ast::Value::Placeholder(name), .. }) = expr.as_ref() {
+                let number = name.strip_prefix('$').and_then(|n| n.parse().ok());
+                if let Some((number, ty)) = number.zip(of_cast(data_type)) {
+                    found.entry(number).or_insert(ty);
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found
+}
+
+/// How many parameters it has: the largest number after a `$`.
+pub fn parameters(statement: &Statement) -> usize {
+    let inner = match statement {
+        Statement::Statement(inner) => inner,
+        Statement::Explain(e) => return parameters(&e.statement),
+        _ => return 0,
+    };
+    let mut most = 0;
+    let _ = ast::visit_expressions(inner.as_ref(), |e| {
+        if let Expr::Value(ast::ValueWithSpan { value: ast::Value::Placeholder(name), .. }) = e {
+            most = most.max(name.strip_prefix('$').and_then(|n| n.parse().ok()).unwrap_or(0));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    most
 }
 
 /// A moment has microseconds, as in the databases. The nanoseconds of DataFusion

@@ -1,6 +1,6 @@
 [package]
 name = "trevo"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Federated SQL engine and JDBC driver: one query across databases, files and services"
@@ -12,7 +12,7 @@ arrow-ipc = "60"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "sqlite"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "query", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "process", "signal", "sync", "time"] }
 async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -30,6 +30,11 @@ csv = "1"
 calamine = "0.40"
 encoding_rs = "0.8"
 libloading = "0.9"
+bytes = "1"
+pgwire = { version = "0.44", default-features = false, features = ["server-api-ring"] }
+# See vendor/README.md.
+arrow-pg = { path = "vendor/arrow-pg" }
+datafusion-pg-catalog = { path = "vendor/datafusion-pg-catalog" }
 
 # The disk of a laptop is not infinite: DataFusion with debug info takes many GB.
 [profile.dev]

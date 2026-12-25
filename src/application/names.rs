@@ -41,11 +41,21 @@ impl Names<'_> {
     fn complete(&self, name: &mut ObjectName, own: &BTreeSet<String>) -> Result<(), String> {
         let Some(parts) = name.0.iter().map(|p| p.as_ident().map(fold)).collect::<Option<Vec<_>>>() else { return Ok(()) };
         let (schema, table) = match &parts[..] {
+            // What the catalog of PostgreSQL calls the whole of it.
+            [home, schema, table] if home == HOME && self.members.split(schema).is_some() => (Some(schema), table),
             [table] if !own.contains(table) && !FUNCTIONS.contains(&table.as_str()) => (None, table),
             // The first part would be the source, if there were one with this name.
             [schema, table] if self.members.get(schema).is_none() && schema != "information_schema" => (Some(schema), table),
             _ => return Ok(()),
         };
+        // `"sales.audit".entries`, for programs that only know schema.table.
+        if let Some((source, inner)) = schema.and_then(|s| self.members.split(s)) {
+            let written = name.0.pop().expect("it has at least one part");
+            let mut full = ObjectName::from(vec![Ident::with_quote('"', source), Ident::with_quote('"', inner)]);
+            full.0.push(written);
+            *name = full;
+            return Ok(());
+        }
         if schema.is_none() && self.members.kept(table).is_some() {
             let written = name.0.pop().expect("it has at least one part");
             let mut full = ObjectName::from(vec![Ident::new(HOME), Ident::new(KEPT)]);

@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{i256, SchemaRef};
+use datafusion::common::ScalarValue;
 
-use super::types::{arrow_schema, ColType, Column};
+use super::types::{arrow_schema, ColType, Column, WIDE_DECIMAL};
 
 /// Access to a row of any driver, already in the transport form:
 /// booleans, integers, dates (days) and times (microseconds) as i64; decimals as text.
@@ -236,6 +237,19 @@ pub fn parse_decimal(text: &str, precision: u8, scale: i8) -> Result<i256, Strin
         value = value.wrapping_add(i256::ONE);
     }
     Ok(if negative { value.wrapping_neg() } else { value })
+}
+
+/// The smallest decimal type that holds the number.
+pub fn decimal_param(text: &str) -> Result<ScalarValue, String> {
+    let scale = text.split_once('.').map_or(0, |(_, f)| f.len());
+    let digits = text.bytes().filter(u8::is_ascii_digit).count();
+    if digits <= 38 {
+        let v = parse_decimal(text, 38, scale as i8)?;
+        let precision = digits.max(scale).max(1) as u8;
+        return Ok(ScalarValue::Decimal128(v.to_i128(), precision, scale as i8));
+    }
+    let ColType::Decimal(p, s) = WIDE_DECIMAL else { unreachable!() };
+    Ok(ScalarValue::Decimal256(Some(parse_decimal(text, p, s)?), p, s))
 }
 
 #[cfg(test)]

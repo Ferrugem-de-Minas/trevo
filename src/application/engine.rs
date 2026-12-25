@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::ScalarValue;
 use datafusion::error::DataFusionError;
@@ -45,6 +46,7 @@ use super::rewrites::Rewrites;
 use super::syntax;
 use super::transaction::{Ledger, Transacted};
 use super::writes;
+use crate::domain::types::ColType;
 
 const ONLY_QUERIES: &str = "this statement changes data, and only queries are allowed here";
 
@@ -407,6 +409,75 @@ impl Engine {
         Ok(())
     }
 
+    /// What a statement takes and gives, without running it. `given` has the types that are known.
+    pub async fn outline(&self, sql: &str, given: &[Option<ColType>]) -> Result<Outline, String> {
+        if setting(sql).is_some() || control(sql).is_some() || execute_on(sql).is_some() {
+            return Ok(Outline { params: vec![], columns: None });
+        }
+        let mut statement = syntax::statement(sql)?;
+        self.rewrite(&mut statement)?;
+        writes::named_columns(&statement).map_err(message)?;
+        writes::prepare(&mut statement);
+        let count = syntax::parameters(&statement).max(given.len());
+        if count > u16::MAX as usize {
+            return Err(format!("a statement takes up to {} parameters", u16::MAX));
+        }
+        let mut types: Vec<Option<ColType>> = given.iter().copied().chain(std::iter::repeat(None)).take(count).collect();
+        for (number, ty) in syntax::casts(&statement) {
+            if let Some(unknown @ None) = types.get_mut(number.wrapping_sub(1)) {
+                *unknown = Some(ty);
+            }
+        }
+        if types.contains(&None) {
+            // Without a type in the query either, it is a text.
+            let found = self.planned(statement.clone(), &types).await;
+            let found = found.map(|(plans, _)| plans).unwrap_or_default();
+            let mut inferred = BTreeMap::new();
+            for plan in &found {
+                let known = plan.get_parameter_types().map_err(message)?;
+                inferred.extend(known.into_iter().filter_map(|(name, ty)| Some((name, ColType::from_arrow(&ty?)))));
+            }
+            for (i, ty) in types.iter_mut().enumerate().filter(|(_, ty)| ty.is_none()) {
+                *ty = Some(inferred.get(&format!("${}", i + 1)).copied().unwrap_or(ColType::Text));
+            }
+        }
+        let (_, columns) = self.planned(statement, &types).await?;
+        Ok(Outline { params: types.into_iter().flatten().collect(), columns })
+    }
+
+    /// The plans that have the parameters of a statement, and the columns of its result.
+    async fn planned(
+        &self,
+        mut statement: Statement,
+        types: &[Option<ColType>],
+    ) -> Result<(Vec<LogicalPlan>, Option<SchemaRef>), String> {
+        let state = self.contexts(&Options::default()).usual.state();
+        let examples: Vec<ScalarValue> = types.iter().map(|ty| ty.map_or(syntax::UNKNOWN, syntax::example)).collect();
+        syntax::typed(&mut statement, &examples);
+        let extra = changes::extra(&mut statement).map_err(message)?;
+        let outline = extra.map(|extra| changes::outline(&statement, &extra));
+        flags::as_numbers(&state, &mut statement).await;
+        let mut plans = vec![state.statement_to_plan(statement).await.map_err(message)?];
+        let mut columns = None;
+        if !matches!(plans[0], LogicalPlan::Dml(_)) {
+            columns = Some(plans[0].schema().as_arrow().clone());
+        }
+        if let Some(outline) = outline {
+            for (sql, gives) in [(outline.conflict, false), (outline.returning, true)] {
+                let Some(sql) = sql else { continue };
+                let mut statement = syntax::statement(&sql)?;
+                labels::mark(&mut statement);
+                flags::as_numbers(&state, &mut statement).await;
+                let plan = state.statement_to_plan(statement).await.map_err(message)?;
+                if gives {
+                    columns = Some(plan.schema().as_arrow().clone());
+                }
+                plans.push(plan);
+            }
+        }
+        Ok((plans, columns.map(|c| Arc::new(labels::without(&c)))))
+    }
+
     async fn run_statement(&self, sql: &str, mut statement: Statement, how: Options) -> Result<Outcome, DataFusionError> {
         let contexts = self.contexts(&how);
         let Options { params, max_rows, allow, watch, .. } = how;
@@ -643,6 +714,14 @@ fn plan_is_volatile(plan: &LogicalPlan) -> Result<bool, DataFusionError> {
         })
     })?;
     Ok(found)
+}
+
+/// What a statement takes and gives.
+#[derive(Debug)]
+pub struct Outline {
+    pub params: Vec<ColType>,
+    /// Nothing for a change without RETURNING.
+    pub columns: Option<SchemaRef>,
 }
 
 /// What a statement gives back.
