@@ -306,7 +306,7 @@ async fn worker() {
     let first: u32 = std::env::var("TREVO_TEST_FIRST").unwrap().parse().unwrap();
     let e = open_with(Path::new(&folder), "").await;
     println!("\nready");
-    for id in first.. {
+    for id in first..=u32::MAX {
         done(&e, "begin").await;
         for source in TOGETHER {
             done(&e, &format!("insert into {source}.tx_morte values ({id}, 'a')")).await;

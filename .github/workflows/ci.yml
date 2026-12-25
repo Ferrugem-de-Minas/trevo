@@ -99,7 +99,8 @@ jobs:
         include:
           # 22.04: an older glibc runs in more distributions.
           - { os: ubuntu-22.04, targets: "linux-x86_64=x86_64-unknown-linux-gnu" }
-          - { os: ubuntu-22.04-arm, targets: "linux-arm64=aarch64-unknown-linux-gnu" }
+          # This machine comes without a Temurin, and Adoptium's download API can be offline.
+          - { os: ubuntu-22.04-arm, targets: "linux-arm64=aarch64-unknown-linux-gnu", java: zulu }
           - { os: windows-2022, targets: "windows-x86_64=x86_64-pc-windows-msvc" }
     runs-on: ${{ matrix.os }}
     defaults: &bash
@@ -110,7 +111,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: "17" }
+        with: { distribution: "${{ matrix.java || 'temurin' }}", java-version: "17" }
       - name: Compile
         run: |
           for item in ${{ matrix.targets }}; do
